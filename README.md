@@ -57,7 +57,7 @@ Each config file describes one database. Relative paths are resolved against the
 
     dbbackup test-connection --config dbbackup.yaml
     dbbackup backup          --config dbbackup.yaml
-    dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db.zst [--target copy.db] [--force] [--no-owner]
+    dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db.zst [--target copy.db] [--force] [--no-owner] [--table name]...
     dbbackup verify          --config dbbackup.yaml --file <backup>
     dbbackup list            --config dbbackup.yaml
     dbbackup version
@@ -169,6 +169,32 @@ Other errors, such as a full disk, can still leave the database half restored. R
 The target name can differ from the one in the backup. `restore` stops at the first document or index that fails. A user with the `restore` role also restores documents that a validation rule would now reject.
 
 With `--force`, the `system.js` collection of the target is replaced as a whole if the backup has one.
+
+## Restoring single tables
+
+    dbbackup restore --config dbbackup.yaml --file <backup> --table users --table orders --force
+
+`--table` restores only the named tables, or collections for MongoDB, each with its indexes and triggers. It can be repeated.
+
+- A table that does not exist in the target is created. One that exists needs `--force` and is replaced, not merged.
+- A name that is not in the backup stops the restore before anything changes; the error lists the names there are.
+- PostgreSQL names are `table` (in schema `public`) or `schema.table`, with exact case and no quotes. A name containing a dot needs its schema.
+- Views, functions and procedures cannot be selected. Neither can partitioned PostgreSQL tables, SQLite virtual tables (such as full-text search) or MongoDB stored JavaScript.
+- The whole backup is read, and downloaded in full from S3.
+
+| Database | Tables linked by foreign keys | If it fails part way |
+|----------|-------------------------------|----------------------|
+| SQLite | restore fails if a restored table would be left with broken links that the backup does not have | unchanged |
+| PostgreSQL | other tables' keys are dropped, added again and checked; a row they cannot satisfy fails the restore | unchanged |
+| MySQL | **not checked: other tables can be left pointing at rows that no longer exist.** A warning names them | **table half restored** |
+| MongoDB | no foreign keys | **collection half restored** |
+
+PostgreSQL:
+
+- Views in the target that read a replaced table are created again from the backup. A view that is not in the backup stops the restore.
+- Types, functions and sequences that the table uses but does not own must already exist in the target.
+- `DROP TABLE ... CASCADE` also removes views and other tables' foreign keys. Restoring the table adds the keys back, but not the views.
+- The table's SQL is written uncompressed next to the backup file while restoring, so there must be free space for it.
 
 ## S3 storage
 
