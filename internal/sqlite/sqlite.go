@@ -11,11 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"time"
 
 	driver "modernc.org/sqlite"
+
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 )
 
 const (
@@ -25,6 +25,26 @@ const (
 
 var sidecars = []string{"-wal", "-shm", "-journal"}
 
+// Test checks that the database can be opened and returns the SQLite version.
+func Test(ctx context.Context, path string) (string, error) {
+	if err := checkDatabaseFile(path); err != nil {
+		return "", err
+	}
+	db, err := open(path, "rw")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+
+	var version string
+	var tables int
+	err = db.QueryRowContext(ctx, "SELECT sqlite_version(), (SELECT count(*) FROM sqlite_schema)").Scan(&version, &tables)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	return "SQLite " + version, nil
+}
+
 // Backup writes a snapshot of the database at src into dir and returns the
 // path of the new file. The file appears under its final name only after it
 // has passed an integrity check.
@@ -32,14 +52,11 @@ func Backup(ctx context.Context, src, dir string) (string, error) {
 	if err := checkDatabaseFile(src); err != nil {
 		return "", fmt.Errorf("source database: %w", err)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("backup directory: %w", err)
-	}
-
 	base := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
-	name := fmt.Sprintf("%s_%s.db", base, time.Now().UTC().Format("20060102T150405Z"))
-	dst := filepath.Join(dir, name)
-
+	dst, err := backupfile.Name(dir, base, ".db")
+	if err != nil {
+		return "", err
+	}
 	if err := snapshot(ctx, src, dst); err != nil {
 		return "", err
 	}
@@ -84,70 +101,23 @@ func Restore(ctx context.Context, backup, target string, force bool) error {
 
 // snapshot copies the database at src to a new file at dst with VACUUM INTO,
 // which reads one consistent state even while other processes are writing.
-func snapshot(ctx context.Context, src, dst string) (err error) {
-	// CreateTemp gives a unique name with mode 0600, and VACUUM INTO accepts
-	// an existing empty file.
-	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".*.partial")
-	if err != nil {
-		return err
-	}
-	partial := tmp.Name()
-	defer func() {
-		// A failed VACUUM INTO can leave a journal next to the partial file.
-		os.Remove(partial)
-		for _, suffix := range sidecars {
-			os.Remove(partial + suffix)
-		}
-	}()
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	db, err := open(src, "rw")
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	abs, err := filepath.Abs(partial)
-	if err != nil {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", abs); err != nil {
-		return fmt.Errorf("snapshot of %s: %w", src, err)
-	}
-	if err := integrityCheck(ctx, partial); err != nil {
-		return fmt.Errorf("new copy of %s: %w", src, err)
-	}
-	if err := syncPath(partial); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return publish(partial, dst)
-}
-
-// publish gives partial its final name without replacing an existing file.
-func publish(partial, dst string) error {
-	err := os.Link(partial, dst)
-	if errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("%s already exists", dst)
-	}
-	if err != nil {
-		// Some filesystems have no hard links.
-		if _, statErr := os.Lstat(dst); statErr == nil {
-			return fmt.Errorf("%s already exists", dst)
-		}
-		if err := os.Rename(partial, dst); err != nil {
+func snapshot(ctx context.Context, src, dst string) error {
+	return backupfile.Create(ctx, dst, func(partial string) error {
+		db, err := open(src, "rw")
+		if err != nil {
 			return err
 		}
-	}
-	// Windows cannot fsync a directory.
-	if runtime.GOOS == "windows" {
+		defer db.Close()
+
+		// VACUUM INTO accepts an existing file as long as it is empty.
+		if _, err := db.ExecContext(ctx, "VACUUM INTO ?", partial); err != nil {
+			return fmt.Errorf("snapshot of %s: %w", src, err)
+		}
+		if err := integrityCheck(ctx, partial); err != nil {
+			return fmt.Errorf("new copy of %s: %w", src, err)
+		}
 		return nil
-	}
-	return syncPath(filepath.Dir(dst))
+	})
 }
 
 // overwrite replaces the contents of an existing database through SQLite's
@@ -313,16 +283,4 @@ func pageSize(ctx context.Context, path string) (int, error) {
 	var n int
 	err = db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&n)
 	return n, err
-}
-
-func syncPath(path string) error {
-	mode := os.O_RDWR
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		mode = os.O_RDONLY
-	}
-	f, err := os.OpenFile(path, mode, 0)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
 }
