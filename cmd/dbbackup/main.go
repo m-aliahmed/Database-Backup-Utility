@@ -7,15 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/s3store"
 )
 
 const (
@@ -43,6 +46,10 @@ type signalError struct{ sig syscall.Signal }
 func (e signalError) Error() string { return "stopped by signal: " + e.sig.String() }
 
 func main() {
+	// The S3 library prints some failures with the log package, as well as
+	// returning them.
+	log.SetOutput(io.Discard)
+
 	ctx, cancel := context.WithCancelCause(context.Background())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -116,9 +123,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	// list only reads the storage directory, so it logs nothing.
+	var store *s3store.Store
+	if s3 := cfg.Storage.S3; s3 != nil {
+		if store, err = s3store.New(ctx, s3store.Config(*s3)); err != nil {
+			fmt.Fprintln(stderr, "dbbackup:", err)
+			return exitUsage
+		}
+	}
+	if store == nil && strings.HasPrefix(file, s3store.Scheme) {
+		fmt.Fprintf(stderr, "dbbackup %s: an s3:// file needs storage.s3 in the config\n", command)
+		return exitUsage
+	}
+
+	// list only reads the storage, so it logs nothing.
 	if command == "list" {
-		if err := list(stdout, stderr, cfg); err != nil {
+		if err := list(ctx, stdout, stderr, cfg, store); err != nil {
 			fmt.Fprintln(stderr, "dbbackup list:", err)
 			return exitFailed
 		}
@@ -171,30 +190,34 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		server, err = db.Test(ctx)
 		if err == nil {
 			result = []any{"server", server}
+			if store != nil {
+				result = append(result, "storage", store.URL())
+				err = store.Check(ctx)
+			}
 		}
 	case "backup":
 		log.Info("started", "database", source)
-		var path string
-		path, err = backup(ctx, db, cfg.Storage.Path)
-		if err == nil {
-			result = []any{"file", path}
-			if info, statErr := os.Stat(path); statErr == nil {
-				result = append(result, "bytes", info.Size())
-			}
-			// The path alone on stdout lets scripts capture it.
-			fmt.Fprintln(stdout, path)
-		}
+		result, err = backup(ctx, db, cfg.Storage.Path, store, stdout)
 	case "restore":
 		log.Info("started", "file", file, "database", target)
-		if _, err = checkSum(ctx, log, file); err == nil {
-			err = db.Restore(ctx, file, target, opts)
+		var local string
+		var cleanup func()
+		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
+			defer cleanup()
+			if _, err = checkSum(ctx, log, local); err == nil {
+				err = db.Restore(ctx, local, target, opts)
+			}
 		}
 	case "verify":
 		log.Info("started", "file", file)
-		var checksum string
-		if checksum, err = checkSum(ctx, log, file); err == nil {
-			err = db.Verify(ctx, file)
-			result = []any{"checksum", checksum}
+		var local, checksum string
+		var cleanup func()
+		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
+			defer cleanup()
+			if checksum, err = checkSum(ctx, log, local); err == nil {
+				err = db.Verify(ctx, local)
+				result = []any{"checksum", checksum}
+			}
 		}
 	}
 	duration := time.Since(start).Round(time.Millisecond)
@@ -214,13 +237,44 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// backup tests the connection first, so that a wrong password or a stopped
-// server is reported before any file is created.
-func backup(ctx context.Context, db engine, dir string) (string, error) {
+// backup tests the database connection and the bucket first, so that a wrong
+// password or key is reported before the dump. It returns what to log.
+func backup(ctx context.Context, db engine, dir string, store *s3store.Store, stdout io.Writer) ([]any, error) {
 	if _, err := db.Test(ctx); err != nil {
-		return "", fmt.Errorf("connection test: %w", err)
+		return nil, fmt.Errorf("connection test: %w", err)
 	}
-	return db.Backup(ctx, dir)
+	if store != nil {
+		if err := store.Check(ctx); err != nil {
+			return nil, fmt.Errorf("storage test: %w", err)
+		}
+	}
+	path, err := db.Backup(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	result := []any{"file", path}
+	if info, err := os.Stat(path); err == nil {
+		result = append(result, "bytes", info.Size())
+	}
+
+	location := path
+	if store != nil {
+		if location, err = store.Upload(ctx, path); err != nil {
+			return nil, fmt.Errorf("%w (the backup is kept at %s)", err, path)
+		}
+		result = append(result, "uploaded", location)
+	}
+	// The location alone on stdout lets scripts capture it.
+	fmt.Fprintln(stdout, location)
+	return result, nil
+}
+
+// fetch returns a local path for file, downloading it into dir if it is in S3.
+func fetch(ctx context.Context, store *s3store.Store, file, dir string) (string, func(), error) {
+	if !strings.HasPrefix(file, s3store.Scheme) {
+		return file, func() {}, nil
+	}
+	return store.Download(ctx, file, dir)
 }
 
 // checkSum stops a damaged file from being used. Backups made before checksums
@@ -234,14 +288,22 @@ func checkSum(ctx context.Context, log *slog.Logger, file string) (string, error
 	return "ok", err
 }
 
-func list(stdout, stderr io.Writer, cfg config.Config) error {
+func list(ctx context.Context, stdout, stderr io.Writer, cfg config.Config, store *s3store.Store) error {
 	name, extensions := backupNames(cfg.Database)
+	// Unfinished files are local even when the backups are in a bucket.
 	backups, unfinished, err := backupfile.List(cfg.Storage.Path, name, extensions)
 	if err != nil {
 		return err
 	}
+	location := cfg.Storage.Path
+	if store != nil {
+		location = store.URL()
+		if backups, err = store.List(ctx, name, extensions); err != nil {
+			return err
+		}
+	}
 	if len(backups) == 0 {
-		fmt.Fprintf(stderr, "no backups of %s in %s\n", name, cfg.Storage.Path)
+		fmt.Fprintf(stderr, "no backups of %s in %s\n", name, location)
 	} else {
 		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "TAKEN (UTC)\tSIZE\tCHECKSUM\tFILE")
