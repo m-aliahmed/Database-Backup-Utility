@@ -1,12 +1,16 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores databases. SQLite is the only database supported so far.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL and MySQL databases.
 
 ## Build
 
 Requires Go 1.27.
 
     go build -o dbbackup ./cmd/dbbackup
+
+PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`. MySQL needs `mysql` and `mysqldump`. SQLite needs no other program.
+
+Tested with PostgreSQL 18 and MySQL 8.4 servers and client tools. MariaDB is not supported.
 
 ## Configuration
 
@@ -18,40 +22,101 @@ Requires Go 1.27.
     log:
       file: ./dbbackup.log   # optional
 
-Relative paths are resolved against the directory of the config file. Unknown keys are rejected.
+For PostgreSQL or MySQL:
+
+    database:
+      type: postgres            # or mysql
+      host: localhost
+      port: 5432                # 3306 for MySQL
+      user: backup_user
+      name: shop
+      password_env: SHOP_DB_PASSWORD     # or password_file: ./shop.password
+    storage:
+      path: ./backups
+
+The password cannot be written in the config file. Without `password_env` or `password_file`, the client tools use their own settings (`~/.pgpass`, `~/.my.cnf`). PostgreSQL receives the password in the environment of the tool; MySQL receives it in a temporary file with mode `0600`. That file then replaces all MySQL option files (`/etc/mysql/my.cnf`, `~/.my.cnf`), so TLS or socket settings in them are ignored when a password is configured.
+
+Each config file describes one database. Relative paths are resolved against the directory of the config file. Unknown keys are rejected.
 
 ## Usage
 
-    dbbackup backup  --config dbbackup.yaml
-    dbbackup restore --config dbbackup.yaml --file backups/app_20261214T120600Z.db [--target copy.db] [--force]
+    dbbackup test-connection --config dbbackup.yaml
+    dbbackup backup          --config dbbackup.yaml
+    dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db [--target copy.db] [--force] [--no-owner]
     dbbackup version
     dbbackup help
 
 `backup` prints the path of the new file on stdout. Logs go to stderr and to `log.file` if set.
 
-`--file` and `--target` are relative to the current directory. Without `--target`, `restore` writes to `database.path`. An existing database is only overwritten with `--force`.
+`--file` is relative to the current directory. `--target` is a file path for SQLite and a database name for PostgreSQL and MySQL; without it, `restore` writes to the configured database.
 
 ## How backups are made
 
-`backup` takes a snapshot with `VACUUM INTO`, so the application can keep running. The snapshot is written to a `.partial` file, checked with `PRAGMA integrity_check`, flushed to disk and then renamed. Backup files are created with mode `0600`.
+| Database | Method | File | Checked before it gets its final name |
+|----------|--------|------|---------------------------------------|
+| SQLite | `VACUUM INTO` | `.db` | `PRAGMA integrity_check` |
+| PostgreSQL | `pg_dump --format=custom` | `.dump` | `pg_restore` reads the whole file |
+| MySQL | `mysqldump --single-transaction` | `.sql` | exit code and the closing `Dump completed` line |
 
-The database directory must be writable by the user running the backup, because SQLite may need to create `-wal` and `-shm` files there.
+The application can keep running. A backup is written to a `.partial` file, flushed to disk and then renamed. Backup files have mode `0600`.
+
+## Permissions
+
+SQLite: the database directory must be writable by the user running the backup, because SQLite may need to create `-wal` and `-shm` files there.
+
+PostgreSQL:
+
+    -- backup only
+    GRANT pg_read_all_data TO backup_user;
+    -- restore: make the user the owner of the target database
+    ALTER DATABASE shop OWNER TO backup_user;
+
+MySQL:
+
+    -- backup
+    GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON shop.* TO backup_user;
+    GRANT SHOW_ROUTINE ON *.* TO backup_user;
+    -- restore
+    GRANT ALL ON shop.* TO backup_user;
+
+`mysqldump` exits successfully but leaves out triggers without `TRIGGER`, and procedures and functions without `SHOW_ROUTINE`, so `backup` refuses to run without them.
 
 ## Restoring
 
-Stop the application first. Anything it wrote after the backup was taken is lost.
+Stop the application first. Anything it wrote after the backup was taken is lost. The target database must already exist, except for a new SQLite file.
 
-Overwriting goes through SQLite's backup API, so the database's locks are respected. It fails, leaving the target unchanged, if:
+Without `--force`, `restore` refuses a SQLite file that exists or a server database that is not empty. With `--force`:
 
-- another process holds a lock on the target for more than 10 seconds
-- the target is in WAL mode and its page size differs from the backup's
+| Database | What is replaced | If it fails part way |
+|----------|------------------|----------------------|
+| SQLite | the whole database | unchanged |
+| PostgreSQL | objects that are in the backup; others stay | unchanged (one transaction) |
+| MySQL | objects that are in the backup; others stay | **half restored** |
 
-It can also fail if the target is damaged. In these cases restore to a new path with `--target`.
+### SQLite
 
-A database restored to a new path:
+Overwriting goes through SQLite's backup API. It fails, leaving the target unchanged, if another process holds a lock for more than 10 seconds, or if the target is in WAL mode and its page size differs from the backup's. Restore to a new path with `--target` in those cases, or if the target is damaged.
 
-- has mode `0600` and belongs to the user who ran the restore
-- is in `delete` journal mode, even if the source used WAL. Run `PRAGMA journal_mode=WAL` if the application does not set it itself.
+A database restored to a new path has mode `0600` and is in `delete` journal mode, even if the source used WAL. Run `PRAGMA journal_mode=WAL` if the application does not set it itself.
+
+### PostgreSQL
+
+Ownership and grants are restored as they were, which requires those roles to exist and the restoring user to be a member of them. `--no-owner` gives every object to the restoring user and restores no grants.
+
+A forced restore fails, and changes nothing, if an object outside the backup depends on one inside it. Extensions that only a superuser may create need a superuser.
+
+A server older than 17 needs client tools of its own version. `pg_restore` 17 and later cannot restore into it, so `test-connection` and `backup` refuse the combination. On Debian and Ubuntu:
+
+    PATH=/usr/lib/postgresql/16/bin:$PATH dbbackup backup --config dbbackup.yaml
+
+### MySQL
+
+Before changing anything, `restore` checks two permissions that would otherwise stop it half way:
+
+- Triggers and functions need `SUPER` when binary logging is on (the default), unless the server has `log_bin_trust_function_creators=1`.
+- Views, triggers, routines and events defined by another user need `SET_ANY_DEFINER`.
+
+Other errors, such as a full disk, can still leave the database half restored. Restoring into a new, empty database and switching the application over avoids this.
 
 ## Exit codes
 
@@ -65,7 +130,11 @@ A database restored to a new path:
 
 ## Limitations
 
-- The integrity check finds structural damage, not changed values. There are no checksums yet.
+- There are no checksums yet. A backup file changed after it was made is not always detected.
+- Users, roles and server-wide settings are not part of a backup.
+- MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
+- TLS settings are left to the client tools' defaults.
+- If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL password file can remain in the temporary directory.
 - If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name can remain in the backup directory. They are safe to delete when no backup is running.
 - Backup names have one-second resolution. A second backup of the same database within the same second fails with "already exists".
 - Only tested on Linux.
@@ -73,3 +142,9 @@ A database restored to a new path:
 ## Tests
 
     go test ./...
+
+This skips the PostgreSQL and MySQL tests. To run them:
+
+    docker compose -f compose.test.yaml up -d --wait
+    DBBACKUP_TEST_SERVERS=1 go test -count=1 ./...
+    docker compose -f compose.test.yaml down
