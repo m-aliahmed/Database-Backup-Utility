@@ -1,0 +1,27 @@
+# Throwaway servers for the integration tests. Data lives in memory and the
+# ports are open on this machine only.
+#   docker compose -f compose.test.yaml up -d --wait
+#   DBBACKUP_TEST_SERVERS=1 go test ./...
+#   docker compose -f compose.test.yaml down
+name: dbbackup-test
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: admin
+    ports: ["127.0.0.1:55432:5432"]
+    tmpfs: ["/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: admin
+    ports: ["127.0.0.1:53306:3306"]
+    tmpfs: ["/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-padmin"]
+      interval: 2s
+      retries: 60
