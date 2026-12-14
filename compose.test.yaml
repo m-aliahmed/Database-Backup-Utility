@@ -7,9 +7,12 @@ name: dbbackup-test
 services:
   postgres:
     image: postgres:18
+    # Both are needed for incremental backups.
+    command: postgres -c summarize_wal=on
     environment:
       POSTGRES_PASSWORD: admin
     ports: ["127.0.0.1:55432:5432"]
+    volumes: ["./testdata/postgres-init.sh:/docker-entrypoint-initdb.d/replication.sh:ro"]
     tmpfs: ["/var/lib/postgresql"]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
