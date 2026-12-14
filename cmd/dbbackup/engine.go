@@ -33,7 +33,7 @@ type engine interface {
 func backupNames(db config.Database) (string, []string) {
 	switch db.Type {
 	case "postgres":
-		return db.Name, []string{".dump"}
+		return db.Name, []string{".dump", backupfile.ChainSuffix}
 	case "mysql":
 		return db.Name, []string{".sql" + backupfile.CompressedSuffix, ".sql"}
 	case "mongodb":
@@ -49,7 +49,7 @@ func newEngine(db config.Database, log *slog.Logger) (engine, string) {
 	switch db.Type {
 	case "postgres":
 		return postgresEngine{postgres.DB{
-			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, Log: log,
+			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, Incremental: db.Incremental, Log: log,
 		}}, db.Name
 	case "mysql":
 		return mysqlEngine{mysql.DB{

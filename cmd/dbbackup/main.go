@@ -33,7 +33,7 @@ var version = "dev"
 
 const usage = `Usage:
   dbbackup test-connection --config <file>
-  dbbackup backup          --config <file>
+  dbbackup backup          --config <file> [--type full|incremental|differential]
   dbbackup restore         --config <file> --file <backup> [--target <db>] [--force] [--no-owner]
                            [--table <name>]...
   dbbackup verify          --config <file> --file <backup>
@@ -95,6 +95,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var file, target string
 	var opts restoreOptions
 	var dryRun bool
+	kind := backupfile.Full
+	if command == "backup" {
+		flags.StringVar(&kind, "type", kind, "full, or with database.incremental also incremental or differential")
+	}
 	if command == "prune" {
 		flags.BoolVar(&dryRun, "dry-run", false, "print what would be deleted, and delete nothing")
 	}
@@ -150,8 +154,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	cannotStart := func(code int, err error) int {
 		fmt.Fprintln(stderr, "dbbackup:", err)
-		slack.backup(ctx, err, 0, nil)
+		slack.backup(ctx, err, 0, "", nil)
 		return code
+	}
+
+	switch {
+	case kind != backupfile.Full && kind != backupfile.Incremental && kind != backupfile.Differential:
+		return cannotStart(exitUsage, fmt.Errorf("--type %q must be full, incremental or differential", kind))
+	case kind != backupfile.Full && !cfg.Database.Incremental:
+		return cannotStart(exitUsage, fmt.Errorf("--type %s needs database.incremental: true, which is for PostgreSQL only so far", kind))
+	}
+
+	// Restoring a physical backup builds a directory and needs no server.
+	physical := backupfile.InChain(file)
+	if physical && command == "restore" {
+		switch {
+		case cfg.Database.Type != "postgres":
+			err = errors.New("this is a PostgreSQL backup")
+		case target == "":
+			err = errors.New("--target is required: a new directory for the server's data")
+		case opts.force || opts.noOwner || len(opts.tables) > 0:
+			err = errors.New("--force, --no-owner and --table do not apply to this kind of backup")
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "dbbackup restore:", err)
+			return exitUsage
+		}
 	}
 
 	var store *s3store.Store
@@ -173,7 +201,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return exitOK
 	}
-	if command != "verify" && command != "prune" {
+	if command != "verify" && command != "prune" && !(physical && command == "restore") {
 		if err := cfg.Database.LoadPassword(); err != nil {
 			return cannotStart(exitUsage, err)
 		}
@@ -204,7 +232,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if target == "" {
 		target = defaultTarget
-	} else if cfg.Database.Type != "sqlite" {
+	} else if cfg.Database.Type != "sqlite" && !physical {
 		if err := config.CheckName(cfg.Database.Type, target); err != nil {
 			fmt.Fprintln(stderr, "dbbackup restore: --target", err)
 			return exitUsage
@@ -218,6 +246,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	start := time.Now()
 	var result []any
+	var note string
 	switch command {
 	case "test-connection":
 		log.Info("started", "database", source)
@@ -231,8 +260,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	case "backup":
-		log.Info("started", "database", source)
-		result, err = backup(ctx, log, cfg, db, store, stdout)
+		log.Info("started", "database", source, "type", kind)
+		result, note, err = backup(ctx, log, cfg, db, store, kind, stdout)
 	case "prune":
 		log.Info("started", "database", source, "dry_run", dryRun)
 		var deleted int
@@ -244,6 +273,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			started = append(started, "tables", strings.Join(opts.tables, ","))
 		}
 		log.Info("started", started...)
+		if physical {
+			var files []string
+			var cleanup func()
+			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
+				defer cleanup()
+				if err = db.(postgresEngine).RestoreChain(ctx, files, target); err == nil {
+					result = []any{"backups", len(files), "next", "stop PostgreSQL and start it on this directory, then take a full backup"}
+				}
+			}
+			break
+		}
 		var local string
 		var cleanup func()
 		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
@@ -254,6 +294,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "verify":
 		log.Info("started", "file", file)
+		if physical && cfg.Database.Type == "postgres" {
+			var files []string
+			var cleanup func()
+			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
+				defer cleanup()
+				for _, f := range files {
+					if err = backupfile.ReadArchive(ctx, f, ""); err != nil {
+						break
+					}
+				}
+				result = []any{"backups", len(files)}
+			}
+			break
+		}
 		var local, checksum string
 		var cleanup func()
 		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
@@ -275,12 +329,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = fmt.Errorf("%w: %w", interrupted, err)
 		}
 		log.Error("finished", "status", "failed", "duration", duration, "error", err)
-		slack.backup(ctx, err, duration, nil)
+		slack.backup(ctx, err, duration, "", nil)
 		return code
 	}
 	log.Info("finished", append([]any{"status", "success", "duration", duration}, result...)...)
 	// A backup that worked stays a success if Slack cannot be reached.
-	slack.backup(ctx, nil, duration, result)
+	slack.backup(ctx, nil, duration, note, result)
 	return exitOK
 }
 
@@ -304,20 +358,25 @@ func testNotification(ctx context.Context, cfg config.Config, stderr io.Writer) 
 
 // backup tests the database connection and the bucket first, so that a wrong
 // password or key is reported before the dump. It returns what to log.
-func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine, store *s3store.Store, stdout io.Writer) ([]any, error) {
+func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine, store *s3store.Store, kind string, stdout io.Writer) (result []any, note string, err error) {
 	if _, err := db.Test(ctx); err != nil {
-		return nil, fmt.Errorf("connection test: %w", err)
+		return nil, "", fmt.Errorf("connection test: %w", err)
 	}
 	if store != nil {
 		if err := store.Check(ctx); err != nil {
-			return nil, fmt.Errorf("storage test: %w", err)
+			return nil, "", fmt.Errorf("storage test: %w", err)
 		}
 	}
-	path, err := db.Backup(ctx, cfg.Storage.Path)
-	if err != nil {
-		return nil, err
+	var path string
+	if cfg.Database.Incremental {
+		path, note, err = chainBackup(ctx, log, cfg, db.(postgresEngine).DB, store, kind)
+	} else {
+		path, err = db.Backup(ctx, cfg.Storage.Path)
 	}
-	result := []any{"file", path}
+	if err != nil {
+		return nil, note, err
+	}
+	result = []any{"file", path}
 	if info, err := os.Stat(path); err == nil {
 		result = append(result, "bytes", info.Size())
 	}
@@ -325,7 +384,7 @@ func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine,
 	location := path
 	if store != nil {
 		if location, err = store.Upload(ctx, path); err != nil {
-			return nil, fmt.Errorf("%w (the backup is kept at %s)", err, path)
+			return nil, note, fmt.Errorf("%w (the backup is kept at %s)", err, path)
 		}
 		result = append(result, "uploaded", location)
 	}
@@ -336,11 +395,11 @@ func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine,
 	if cfg.Retention != (config.Retention{}) {
 		deleted, err := prune(ctx, log, cfg, store, filepath.Base(path), false, stdout)
 		if err != nil {
-			return nil, fmt.Errorf("the new backup is saved at %s, but deleting old backups failed: %w", location, err)
+			return nil, note, fmt.Errorf("the new backup is saved at %s, but deleting old backups failed: %w", location, err)
 		}
 		result = append(result, "deleted", deleted)
 	}
-	return result, nil
+	return result, note, nil
 }
 
 // fetch returns a local path for file, downloading it into dir if it is in S3.
@@ -380,13 +439,17 @@ func list(ctx context.Context, stdout, stderr io.Writer, cfg config.Config, stor
 		fmt.Fprintf(stderr, "no backups of %s in %s\n", name, location)
 	} else {
 		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "TAKEN (UTC)\tSIZE\tCHECKSUM\tFILE")
+		fmt.Fprintln(w, "TAKEN (UTC)\tSIZE\tTYPE\tSINCE\tCHECKSUM\tFILE")
 		for _, b := range backups {
 			checksum := "yes"
 			if !b.Checksum {
 				checksum = "no"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", b.Taken.Format(time.DateTime), size(b.Size), checksum, b.Path)
+			since := "-"
+			if !b.Parent.IsZero() {
+				since = b.Parent.Format(time.DateTime)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", b.Taken.Format(time.DateTime), size(b.Size), b.Type, since, checksum, b.Path)
 		}
 		if err := w.Flush(); err != nil {
 			return err

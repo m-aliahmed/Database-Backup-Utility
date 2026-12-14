@@ -42,9 +42,10 @@ func newNotifier(cfg config.Config, log *slog.Logger) *notifier {
 	return &notifier{webhook, slack.On == "always", fmt.Sprintf("%s (%s) on %s", database, cfg.Database.Type, host), log}
 }
 
-// backup sends the result. result holds the pairs that are logged.
-func (n *notifier) backup(ctx context.Context, failure error, duration time.Duration, result []any) {
-	if n == nil || failure == nil && !n.always {
+// backup sends the result. result holds the pairs that are logged. A note about
+// something the user should know is sent even after a success.
+func (n *notifier) backup(ctx context.Context, failure error, duration time.Duration, note string, result []any) {
+	if n == nil || failure == nil && !n.always && note == "" {
 		return
 	}
 	var text string
@@ -56,6 +57,9 @@ func (n *notifier) backup(ctx context.Context, failure error, duration time.Dura
 		text = fmt.Sprintf("Backup FAILED: %s\nAfter: %s\nError: %s", n.subject, duration, string(message))
 	} else {
 		text = fmt.Sprintf("Backup succeeded: %s\nTook: %s", n.subject, duration)
+		if note != "" {
+			text += "\nNote: " + note
+		}
 		for i := 0; i+1 < len(result); i += 2 {
 			text += fmt.Sprintf("\n%s: %v", result[i], result[i+1])
 		}
