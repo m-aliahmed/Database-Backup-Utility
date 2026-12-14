@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/mongodb"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/mysql"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/postgres"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/sqlite"
@@ -35,6 +36,10 @@ func newEngine(db config.Database, log *slog.Logger) (engine, string) {
 		return mysqlEngine{mysql.DB{
 			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, Log: log,
 		}}, db.Name
+	case "mongodb":
+		return mongoEngine{mongodb.DB{
+			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, AuthDatabase: db.AuthDatabase, Log: log,
+		}}, db.Name
 	default:
 		return sqliteEngine{db.Path}, db.Path
 	}
@@ -63,5 +68,11 @@ func (e postgresEngine) Restore(ctx context.Context, file, target string, opts r
 type mysqlEngine struct{ mysql.DB }
 
 func (e mysqlEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
+	return e.DB.Restore(ctx, file, target, opts.force)
+}
+
+type mongoEngine struct{ mongodb.DB }
+
+func (e mongoEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
 	return e.DB.Restore(ctx, file, target, opts.force)
 }
