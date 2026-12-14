@@ -24,7 +24,9 @@ type DB struct {
 	User     string
 	Name     string
 	Password string
-	Log      *slog.Logger
+	// Incremental turns on the checks for incremental backups.
+	Incremental bool
+	Log         *slog.Logger
 }
 
 // Objects in a schema that PostgreSQL or an extension created do not count.
@@ -48,6 +50,11 @@ func (db DB) Test(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if db.Incremental {
+		if err := db.checkChains(ctx); err != nil {
+			return "", err
+		}
+	}
 	return "PostgreSQL " + version, nil
 }
 
@@ -67,15 +74,7 @@ func (db DB) checkVersions(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("unexpected server version %q", out)
 	}
 
-	out, err = tool.Command{Name: "pg_restore", Args: []string{"--version"}}.Output(ctx, db.Log)
-	if err != nil {
-		return "", err
-	}
-	m := toolVersion.FindStringSubmatch(out)
-	if m == nil {
-		return "", fmt.Errorf("unexpected pg_restore version %q", out)
-	}
-	client, err := strconv.Atoi(m[1])
+	client, err := db.clientVersion(ctx, "pg_restore")
 	if err != nil {
 		return "", err
 	}
@@ -83,6 +82,19 @@ func (db DB) checkVersions(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("pg_restore %d cannot restore into PostgreSQL %s: put the client tools of the server's version first in PATH", client, version)
 	}
 	return version, nil
+}
+
+// clientVersion returns the major version of an installed client program.
+func (db DB) clientVersion(ctx context.Context, program string) (int, error) {
+	out, err := tool.Command{Name: program, Args: []string{"--version"}}.Output(ctx, db.Log)
+	if err != nil {
+		return 0, err
+	}
+	m := toolVersion.FindStringSubmatch(out)
+	if m == nil {
+		return 0, fmt.Errorf("unexpected %s version %q", program, out)
+	}
+	return strconv.Atoi(m[1])
 }
 
 // Backup writes a custom-format dump into dir and returns its path.
