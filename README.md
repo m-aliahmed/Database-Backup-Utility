@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL and MySQL databases.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases.
 
 ## Build
 
@@ -8,9 +8,9 @@ Requires Go 1.27.
 
     go build -o dbbackup ./cmd/dbbackup
 
-PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`. MySQL needs `mysql` and `mysqldump`. SQLite needs no other program.
+PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`. MySQL needs `mysql` and `mysqldump`. MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
 
-Tested with PostgreSQL 18 and MySQL 8.4 servers and client tools. MariaDB is not supported.
+Tested with PostgreSQL 18, MySQL 8.4 and MongoDB 8.0 servers, and Database Tools 100.20.1. MariaDB is not supported.
 
 ## Configuration
 
@@ -36,6 +36,21 @@ For PostgreSQL or MySQL:
 
 The password cannot be written in the config file. Without `password_env` or `password_file`, the client tools use their own settings (`~/.pgpass`, `~/.my.cnf`). PostgreSQL receives the password in the environment of the tool; MySQL receives it in a temporary file with mode `0600`. That file then replaces all MySQL option files (`/etc/mysql/my.cnf`, `~/.my.cnf`), so TLS or socket settings in them are ignored when a password is configured.
 
+For MongoDB:
+
+    database:
+      type: mongodb
+      host: localhost           # default
+      port: 27017               # default
+      user: backup_user         # leave out, with the password, if the server has no access control
+      name: shop
+      password_env: SHOP_DB_PASSWORD
+      auth_database: admin      # where the user is defined; default admin
+    storage:
+      path: ./backups
+
+The MongoDB tools receive the password in a temporary config file with mode `0600`.
+
 Each config file describes one database. Relative paths are resolved against the directory of the config file. Unknown keys are rejected.
 
 ## Usage
@@ -48,7 +63,7 @@ Each config file describes one database. Relative paths are resolved against the
 
 `backup` prints the path of the new file on stdout. Logs go to stderr and to `log.file` if set.
 
-`--file` is relative to the current directory. `--target` is a file path for SQLite and a database name for PostgreSQL and MySQL; without it, `restore` writes to the configured database.
+`--file` is relative to the current directory. `--target` is a file path for SQLite and a database name for the others; without it, `restore` writes to the configured database.
 
 ## How backups are made
 
@@ -57,8 +72,13 @@ Each config file describes one database. Relative paths are resolved against the
 | SQLite | `VACUUM INTO` | `.db` | `PRAGMA integrity_check` |
 | PostgreSQL | `pg_dump --format=custom` | `.dump` | `pg_restore` reads the whole file |
 | MySQL | `mysqldump --single-transaction` | `.sql` | exit code and the closing `Dump completed` line |
+| MongoDB | `mongodump --archive --gzip` | `.archive.gz` | the whole file is decompressed and its collection list read |
 
-The application can keep running. A backup is written to a `.partial` file, flushed to disk and then renamed. Backup files have mode `0600`.
+The application can keep running. A MongoDB backup is the exception in one respect: collections are copied one after another, so **writes made during the backup can leave collections out of step with each other**. Pause writes if they must match.
+
+`test-connection` and `backup` refuse a MongoDB database without collections, because MongoDB does not report a misspelled name and the backup would be empty.
+
+A backup is written to a `.partial` file, flushed to disk and then renamed. Backup files have mode `0600`.
 
 ## Permissions
 
@@ -81,9 +101,16 @@ MySQL:
 
 `mysqldump` exits successfully but leaves out triggers without `TRIGGER`, and procedures and functions without `SHOW_ROUTINE`, so `backup` refuses to run without them.
 
+MongoDB, using built-in roles:
+
+    db.createUser({user: "backup_user",  pwd: passwordPrompt(), roles: ["backup"]})
+    db.createUser({user: "restore_user", pwd: passwordPrompt(), roles: ["restore"]})
+
+`dbOwner` on the database is enough to restore plain collections, indexes and views. Stored JavaScript, time series collections and validation rules need the `restore` role, granted directly. `dbOwner` cannot back up time series collections.
+
 ## Restoring
 
-Stop the application first. Anything it wrote after the backup was taken is lost. The target database must already exist, except for a new SQLite file.
+Stop the application first. Anything it wrote after the backup was taken is lost. The target database must already exist for PostgreSQL and MySQL.
 
 Without `--force`, `restore` refuses a SQLite file that exists or a server database that is not empty. With `--force`:
 
@@ -92,6 +119,7 @@ Without `--force`, `restore` refuses a SQLite file that exists or a server datab
 | SQLite | the whole database | unchanged |
 | PostgreSQL | objects that are in the backup; others stay | unchanged (one transaction) |
 | MySQL | objects that are in the backup; others stay | **half restored** |
+| MongoDB | collections that are in the backup; others stay | **half restored** |
 
 ### SQLite
 
@@ -118,6 +146,12 @@ Before changing anything, `restore` checks two permissions that would otherwise 
 
 Other errors, such as a full disk, can still leave the database half restored. Restoring into a new, empty database and switching the application over avoids this.
 
+### MongoDB
+
+The target name can differ from the one in the backup. `restore` stops at the first document or index that fails. A user with the `restore` role also restores documents that a validation rule would now reject.
+
+With `--force`, the `system.js` collection of the target is replaced as a whole if the backup has one.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -133,8 +167,9 @@ Other errors, such as a full disk, can still leave the database half restored. R
 - There are no checksums yet. A backup file changed after it was made is not always detected.
 - Users, roles and server-wide settings are not part of a backup.
 - MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
+- MongoDB: single servers only (no sharded clusters), no connection strings such as `mongodb+srv://`, and no TLS settings.
 - TLS settings are left to the client tools' defaults.
-- If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL password file can remain in the temporary directory.
+- If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL or MongoDB password file can remain in the temporary directory.
 - If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name can remain in the backup directory. They are safe to delete when no backup is running.
 - Backup names have one-second resolution. A second backup of the same database within the same second fails with "already exists".
 - Only tested on Linux.
@@ -143,7 +178,7 @@ Other errors, such as a full disk, can still leave the database half restored. R
 
     go test ./...
 
-This skips the PostgreSQL and MySQL tests. To run them:
+This skips the PostgreSQL, MySQL and MongoDB tests. To run them:
 
     docker compose -f compose.test.yaml up -d --wait
     DBBACKUP_TEST_SERVERS=1 go test -count=1 ./...
