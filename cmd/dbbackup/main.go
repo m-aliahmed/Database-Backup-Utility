@@ -33,6 +33,7 @@ const usage = `Usage:
   dbbackup test-connection --config <file>
   dbbackup backup          --config <file>
   dbbackup restore         --config <file> --file <backup> [--target <db>] [--force] [--no-owner]
+                           [--table <name>]...
   dbbackup verify          --config <file> --file <backup>
   dbbackup list            --config <file>
   dbbackup version
@@ -97,6 +98,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		flags.StringVar(&target, "target", "", "SQLite file or database name to restore into (default: the configured database)")
 		flags.BoolVar(&opts.force, "force", false, "restore even if the target exists or is not empty")
 		flags.BoolVar(&opts.noOwner, "no-owner", false, "PostgreSQL: give objects to the connecting user and skip grants")
+		flags.Func("table", "restore only this table or collection (repeatable)", func(name string) error {
+			if name == "" {
+				return errors.New("empty name")
+			}
+			opts.tables = append(opts.tables, name)
+			return nil
+		})
 	}
 
 	if err := flags.Parse(args); err != nil {
@@ -199,7 +207,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		log.Info("started", "database", source)
 		result, err = backup(ctx, db, cfg.Storage.Path, store, stdout)
 	case "restore":
-		log.Info("started", "file", file, "database", target)
+		started := []any{"file", file, "database", target}
+		if len(opts.tables) > 0 {
+			started = append(started, "tables", strings.Join(opts.tables, ","))
+		}
+		log.Info("started", started...)
 		var local string
 		var cleanup func()
 		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {

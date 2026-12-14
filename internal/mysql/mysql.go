@@ -95,13 +95,17 @@ func (db DB) Verify(ctx context.Context, file string) error {
 	return checkComplete(ctx, file)
 }
 
-// Restore loads the dump into the database called target. MySQL cannot roll
-// back table changes, so a failure part way leaves the database half restored.
-func (db DB) Restore(ctx context.Context, file, target string, force bool) error {
+// Restore loads the dump, or only the named tables of it, into the database
+// called target. MySQL cannot roll back table changes, so a failure part way
+// leaves the database half restored.
+func (db DB) Restore(ctx context.Context, file, target string, tables []string, force bool) error {
 	if err := checkComplete(ctx, file); err != nil {
 		return fmt.Errorf("backup file: %w", err)
 	}
 
+	if len(tables) > 0 {
+		return db.restoreTables(ctx, file, target, tables, force)
+	}
 	count, err := db.query(ctx, target, countObjects)
 	if err != nil {
 		return err
@@ -110,18 +114,28 @@ func (db DB) Restore(ctx context.Context, file, target string, force bool) error
 		return fmt.Errorf("database %s is not empty; use --force to replace the objects that are in the backup", target)
 	}
 
-	if err := db.checkRestorePrivileges(ctx, file, target); err != nil {
-		return err
-	}
-
 	f, err := backupfile.Open(file)
 	if err != nil {
 		return err
 	}
+	err = db.checkRestorePrivileges(ctx, backupfile.WithContext(ctx, f), target)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+
+	f, err = backupfile.Open(file)
+	if err != nil {
+		return err
+	}
 	defer f.Close()
+	return db.load(ctx, f, target)
+}
+
+// load runs the SQL from dump in the target database.
+func (db DB) load(ctx context.Context, dump io.Reader, target string) error {
 	// --binary-mode also stops the file from running client commands such as
 	// "\!", which starts a shell.
-	err = db.run(ctx, "mysql", f, "--binary-mode", "--default-character-set=utf8mb4", "--database="+target)
+	err := db.run(ctx, "mysql", dump, "--binary-mode", "--default-character-set=utf8mb4", "--database="+target)
 	if err != nil {
 		return fmt.Errorf("%w (the database %s may be partly restored)", err, target)
 	}

@@ -27,6 +27,9 @@ const (
 type contents struct {
 	database    string
 	collections []string
+	// selectable maps each collection that can be restored on its own to
+	// whether that needs more than rights on the database.
+	selectable map[string]bool
 	// special is set when restoring needs more than rights on the database:
 	// stored JavaScript, time series or validation rules.
 	special bool
@@ -88,8 +91,18 @@ func readArchive(path string) (contents, error) {
 		}
 		found.database = entry.Database
 		found.collections = append(found.collections, entry.Collection)
-		if needsRestoreRole(entry.Collection, entry.Metadata) {
+		special := needsRestoreRole(entry.Collection, entry.Metadata)
+		if special {
 			found.special = true
+		}
+		// A time series collection is listed under its own name and that of
+		// the collection that stores it.
+		name := strings.TrimPrefix(entry.Collection, "system.buckets.")
+		if !strings.HasPrefix(name, "system.") && !isView(entry.Metadata) {
+			if found.selectable == nil {
+				found.selectable = map[string]bool{}
+			}
+			found.selectable[name] = found.selectable[name] || special
 		}
 	}
 
@@ -117,6 +130,13 @@ func needsRestoreRole(collection, metadata string) bool {
 		return false
 	}
 	return m.Type == "timeseries" || len(m.Options.Validator) > 0
+}
+
+func isView(metadata string) bool {
+	var m struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal([]byte(metadata), &m) == nil && m.Type == "view"
 }
 
 func (c contents) has(collection string) bool {

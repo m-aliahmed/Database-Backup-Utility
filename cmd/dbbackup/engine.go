@@ -15,6 +15,8 @@ import (
 type restoreOptions struct {
 	force   bool
 	noOwner bool
+	// tables, if set, restores only these tables or collections.
+	tables []string
 }
 
 // engine is what each database type provides. A target is a file path for
@@ -73,6 +75,9 @@ func (e sqliteEngine) Backup(ctx context.Context, dir string) (string, error) {
 }
 
 func (e sqliteEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
+	if len(opts.tables) > 0 {
+		return sqlite.RestoreTables(ctx, file, target, opts.tables, opts.force)
+	}
 	return sqlite.Restore(ctx, file, target, opts.force)
 }
 
@@ -83,17 +88,17 @@ func (e sqliteEngine) Verify(ctx context.Context, file string) error {
 type postgresEngine struct{ postgres.DB }
 
 func (e postgresEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
-	return e.DB.Restore(ctx, file, target, postgres.RestoreOptions{Force: opts.force, NoOwner: opts.noOwner})
+	return e.DB.Restore(ctx, file, target, postgres.RestoreOptions{Force: opts.force, NoOwner: opts.noOwner, Tables: opts.tables})
 }
 
 type mysqlEngine struct{ mysql.DB }
 
 func (e mysqlEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
-	return e.DB.Restore(ctx, file, target, opts.force)
+	return e.DB.Restore(ctx, file, target, opts.tables, opts.force)
 }
 
 type mongoEngine struct{ mongodb.DB }
 
 func (e mongoEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
-	return e.DB.Restore(ctx, file, target, opts.force)
+	return e.DB.Restore(ctx, file, target, opts.tables, opts.force)
 }

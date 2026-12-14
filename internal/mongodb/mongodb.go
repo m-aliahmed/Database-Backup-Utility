@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -103,9 +104,10 @@ func (db DB) Verify(_ context.Context, file string) error {
 	return err
 }
 
-// Restore loads the archive into the database called target. MongoDB cannot
-// roll this back, so a failure part way leaves the database half restored.
-func (db DB) Restore(ctx context.Context, file, target string, force bool) error {
+// Restore loads the archive, or only the named collections of it, into the
+// database called target. MongoDB cannot roll this back, so a failure part way
+// leaves the database half restored.
+func (db DB) Restore(ctx context.Context, file, target string, only []string, force bool) error {
 	archive, err := readArchive(file)
 	if err != nil {
 		return fmt.Errorf("backup file: %w", err)
@@ -115,12 +117,38 @@ func (db DB) Restore(ctx context.Context, file, target string, force bool) error
 		"--archive=" + file, "--gzip", "--stopOnError",
 		"--nsFrom=" + archive.database + ".*", "--nsTo=" + target + ".*",
 	}
+	special := archive.special
+	if len(only) > 0 {
+		special = false
+		for _, name := range only {
+			needsRole, ok := archive.selectable[name]
+			if !ok {
+				return fmt.Errorf("the backup has no collection %q; it has: %s", name, strings.Join(slices.Sorted(maps.Keys(archive.selectable)), ", "))
+			}
+			special = special || needsRole
+			// "*" is a wildcard in this option unless escaped.
+			args = append(args, "--nsInclude="+archive.database+"."+strings.NewReplacer(`\`, `\\`, `*`, `\*`).Replace(name))
+		}
+	}
+
 	err = db.connect(ctx, target, func(database *mongo.Database) error {
 		names, err := collections(ctx, database)
 		if err != nil {
 			return err
 		}
-		if len(names) > 0 && !force {
+		// Whether this restore replaces anything.
+		replacing := len(names) > 0
+		if len(only) > 0 {
+			replacing = false
+			for _, name := range only {
+				if slices.Contains(names, name) {
+					if !force {
+						return fmt.Errorf("collection %s already exists in %s; use --force to replace it", name, target)
+					}
+					replacing = true
+				}
+			}
+		} else if replacing && !force {
 			return fmt.Errorf("database %s is not empty; use --force to replace the collections that are in the backup", target)
 		}
 
@@ -131,15 +159,15 @@ func (db DB) Restore(ctx context.Context, file, target string, force bool) error
 		if privileged {
 			// Documents older than a validation rule must come back too.
 			args = append(args, "--bypassDocumentValidation")
-		} else if archive.special {
+		} else if special {
 			return errors.New("the backup has stored JavaScript, time series or validation rules: " +
 				"restore with a user that has the restore role. Nothing was changed")
 		}
 
-		if len(names) > 0 {
+		if replacing {
 			args = append(args, "--drop")
 			// --drop skips stored JavaScript, which then fails as duplicates.
-			if archive.has("system.js") && slices.Contains(names, "system.js") {
+			if len(only) == 0 && archive.has("system.js") && slices.Contains(names, "system.js") {
 				if err := database.Collection("system.js").Drop(ctx); err != nil {
 					return fmt.Errorf("dropping system.js: %w", err)
 				}
