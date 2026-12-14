@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily database backup (%i)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+# Runs a missed backup when the machine is next on.
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

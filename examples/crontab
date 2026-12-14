@@ -1,0 +1,2 @@
+# Daily at 02:00. flock skips a run while the previous one is still going.
+0 2 * * * flock -n /tmp/dbbackup-shop.lock /usr/local/bin/dbbackup backup --config /etc/dbbackup/shop.yaml >>/var/lib/dbbackup/cron.log 2>&1

@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
 
 ## Build
 
@@ -60,6 +60,8 @@ Each config file describes one database. Relative paths are resolved against the
     dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db.zst [--target copy.db] [--force] [--no-owner] [--table name]...
     dbbackup verify          --config dbbackup.yaml --file <backup>
     dbbackup list            --config dbbackup.yaml
+    dbbackup prune           --config dbbackup.yaml [--dry-run]
+    dbbackup test-notification --config dbbackup.yaml
     dbbackup version
     dbbackup help
 
@@ -85,6 +87,64 @@ A backup is written to a `.partial` file, flushed to disk and then renamed. Back
 `zstd -d <file>` unpacks a `.zst` file by hand. On a 12-core machine, a 275 MB MySQL dump became 95 MB and a 256 MB SQLite database 102 MB; the backups took about 6 and 4 seconds. Results depend on the data and the machine.
 
 SQLite needs temporary space for an uncompressed copy: in the backup directory during `backup` and `verify`, and next to the target when overwriting with `restore`.
+
+## Scheduling
+
+`dbbackup` has no scheduler of its own: systemd or cron runs `dbbackup backup`. Neither gives it your shell's environment, so use `password_file` or an environment file, and absolute paths for `storage.path`.
+
+### systemd
+
+[examples/dbbackup@.service](examples/dbbackup@.service) and [examples/dbbackup@.timer](examples/dbbackup@.timer) run `/etc/dbbackup/<name>.yaml` daily at 02:00 as the user `dbbackup`, and read variables from `/etc/dbbackup/<name>.env` if it exists. For a config called `shop.yaml`:
+
+    sudo useradd --system --create-home --home-dir /var/lib/dbbackup dbbackup
+    sudo install -m 755 dbbackup /usr/local/bin/
+    sudo install -d -m 750 -g dbbackup /etc/dbbackup
+    # add shop.yaml, and a password file that only dbbackup can read
+    sudo cp examples/dbbackup@.service examples/dbbackup@.timer /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl start dbbackup@shop.service        # one run, to check the setup
+    sudo systemctl enable --now dbbackup@shop.timer
+
+`journalctl -u dbbackup@shop` shows the runs and `systemctl list-timers` the next one. A run missed while the machine was off is made at the next start. By systemd's rules, a service that is still running is not started a second time.
+
+The units were tested as user units (`systemctl --user`) with the paths changed; the steps above, as system units, have not been run.
+
+### cron
+
+See [examples/crontab](examples/crontab). `flock` skips a run while the previous one is still going. The command line was tested with an empty environment, not from cron itself.
+
+## Retention
+
+Nothing is deleted unless the config says so:
+
+    retention:
+      local:                # files in storage.path
+        keep_last: 3
+      s3:                   # objects in the bucket
+        keep_last: 7
+        keep_days: 30
+
+A backup is kept if either `keep_last` or `keep_days` covers it, so the example keeps at least 7 in the bucket, and more if more are under 30 days old. Age comes from the time in the file name.
+
+- `backup` deletes old backups after the new one is stored. `prune` does it on its own, and `prune --dry-run` only prints what would go.
+- The newest backup is never deleted, and a failed backup deletes nothing.
+- With S3 configured, a local file is deleted only if the bucket holds a backup of the same name and size. A backup whose upload failed therefore stays, with a warning on every run. Keep at least as many in the bucket as on disk, or the extra local files are never deleted.
+- Backups are matched by database name. Give two databases with the same name different `storage.path` directories and S3 prefixes.
+- If deleting fails, `backup` exits 1 and says that the new backup is saved.
+- In a bucket with versioning or Object Lock, deleting only hides a backup: the old version stays and still costs money, and Object Lock keeps it from being removed until the lock ends. Neither has been tested.
+
+## Slack notifications
+
+    notifications:
+      slack:
+        webhook_env: SLACK_WEBHOOK     # or webhook_file: ./slack.webhook
+        on: failure                    # default; or always
+
+The value is the address of a Slack [incoming webhook](https://api.slack.com/messaging/webhooks). Anyone who has it can post, so it cannot be written in the config file. `dbbackup test-notification` sends a test message.
+
+Only `backup` sends messages. A failure message includes the error text, which can quote what the database reported. If Slack cannot be reached, or the webhook cannot be read, the error is logged and the exit code stays that of the backup. Nothing is sent if the config file itself is invalid, or if the job never runs.
+
+Tested against a local stand-in server, **not against Slack itself**.
 
 ## Checksums, verify and list
 
@@ -208,7 +268,7 @@ PostgreSQL:
 
 Credentials cannot be written in the config file. They are found the way the `aws` command finds them: environment variables, `~/.aws` (with `AWS_PROFILE`), or the IAM role of the machine. The bucket must exist.
 
-`backup` checks the bucket before dumping, builds and checks the file in `storage.path`, uploads it with its `.sha256` file, and compares the size the server reports. It prints the `s3://` address. **The local copy is kept**; nothing deletes old backups yet. If the upload fails, the command exits 1 and the local file is still there. Existing objects are not overwritten.
+`backup` checks the bucket before dumping, builds and checks the file in `storage.path`, uploads it with its `.sha256` file, and compares the size the server reports. It prints the `s3://` address. The local copy is kept; see [Retention](#retention). If the upload fails, the command exits 1 and the local file is still there. Existing objects are not overwritten.
 
 With S3 configured, `list` shows the bucket, not the local directory. `verify` and `restore` accept an address:
 
@@ -227,7 +287,7 @@ Permissions the tool needs:
       ]
     }
 
-`s3:DeleteObject` is only used to remove the checksum file after a failed upload. This policy has not been tried against AWS.
+`s3:DeleteObject` is used by retention, and to remove the checksum file after a failed upload. This policy has not been tried against AWS.
 
 Add a lifecycle rule to the bucket that aborts incomplete multipart uploads after a few days. A process that is killed with SIGKILL, or loses the network, cannot clean up its upload, and AWS charges for the stored parts.
 

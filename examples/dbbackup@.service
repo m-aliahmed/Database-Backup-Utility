@@ -1,0 +1,14 @@
+# Backs up the database described in /etc/dbbackup/<name>.yaml.
+[Unit]
+Description=Database backup (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=dbbackup
+EnvironmentFile=-/etc/dbbackup/%i.env
+ExecStart=/usr/local/bin/dbbackup backup --config /etc/dbbackup/%i.yaml
+# On stop, only dbbackup gets SIGTERM. It stops the dump tool and removes the
+# unfinished file.
+KillMode=mixed
