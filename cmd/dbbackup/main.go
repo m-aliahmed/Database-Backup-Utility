@@ -129,7 +129,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		target = defaultTarget
 	} else if cfg.Database.Type != "sqlite" {
-		if err := config.CheckName(target); err != nil {
+		if err := config.CheckName(cfg.Database.Type, target); err != nil {
 			fmt.Fprintln(stderr, "dbbackup restore: --target", err)
 			return exitUsage
 		}

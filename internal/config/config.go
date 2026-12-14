@@ -24,13 +24,15 @@ type Database struct {
 	// Path is used by SQLite only.
 	Path string `yaml:"path"`
 
-	// The rest is used by PostgreSQL and MySQL.
+	// The rest is used by the database servers.
 	Host         string `yaml:"host"`
 	Port         int    `yaml:"port"`
 	User         string `yaml:"user"`
 	Name         string `yaml:"name"`
 	PasswordEnv  string `yaml:"password_env"`
 	PasswordFile string `yaml:"password_file"`
+	// AuthDatabase is where a MongoDB user is defined.
+	AuthDatabase string `yaml:"auth_database"`
 
 	// Password is read from PasswordEnv or PasswordFile by Load.
 	Password string `yaml:"-"`
@@ -90,14 +92,14 @@ func (c Config) validate() error {
 		if db.Path == "" {
 			return errors.New("database.path is required")
 		}
-		if db.Host != "" || db.Port != 0 || db.User != "" || db.Name != "" || db.PasswordEnv != "" || db.PasswordFile != "" {
+		if db.Host != "" || db.Port != 0 || db.User != "" || db.Name != "" || db.PasswordEnv != "" || db.PasswordFile != "" || db.AuthDatabase != "" {
 			return errors.New("sqlite uses only database.type and database.path")
 		}
-	case "postgres", "mysql":
+	case "postgres", "mysql", "mongodb":
 		if db.Path != "" {
 			return fmt.Errorf("database.path is for sqlite, not %s", db.Type)
 		}
-		if err := CheckName(db.Name); err != nil {
+		if err := CheckName(db.Type, db.Name); err != nil {
 			return fmt.Errorf("database.name %w", err)
 		}
 		if db.Port < 0 || db.Port > 65535 {
@@ -106,8 +108,15 @@ func (c Config) validate() error {
 		if db.PasswordEnv != "" && db.PasswordFile != "" {
 			return errors.New("set database.password_env or database.password_file, not both")
 		}
+		password := db.PasswordEnv != "" || db.PasswordFile != ""
+		switch {
+		case db.Type != "mongodb" && db.AuthDatabase != "":
+			return errors.New("database.auth_database is for mongodb only")
+		case db.Type == "mongodb" && password != (db.User != ""):
+			return errors.New("mongodb needs both database.user and a password, or neither")
+		}
 	default:
-		return fmt.Errorf("database.type %q is not supported (supported: sqlite, postgres, mysql)", db.Type)
+		return fmt.Errorf("database.type %q is not supported (supported: sqlite, postgres, mysql, mongodb)", db.Type)
 	}
 	if c.Storage.Path == "" {
 		return errors.New("storage.path is required")
@@ -117,7 +126,15 @@ func (c Config) validate() error {
 
 // CheckName rejects database names that the client programs would read as an
 // option or a connection string, or that cannot be part of a file name.
-func CheckName(name string) error {
+func CheckName(kind, name string) error {
+	if kind == "mongodb" {
+		if strings.ContainsAny(name, `.*$" `) {
+			return fmt.Errorf("%q must not contain a space or any of . * $ \"", name)
+		}
+		if name == "admin" || name == "local" || name == "config" {
+			return fmt.Errorf("%q is a MongoDB system database", name)
+		}
+	}
 	switch {
 	case name == "":
 		return errors.New("is required")
