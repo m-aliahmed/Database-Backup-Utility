@@ -13,7 +13,8 @@ import (
 	"strings"
 )
 
-const checksumSuffix = ".sha256"
+// ChecksumSuffix is added to a backup's name to get its checksum file.
+const ChecksumSuffix = ".sha256"
 
 // ErrNoChecksum is returned by CheckSum for a backup without a checksum file.
 var ErrNoChecksum = errors.New("no checksum file")
@@ -25,14 +26,14 @@ func writeChecksum(ctx context.Context, path, dst string) error {
 	if err != nil {
 		return err
 	}
-	return Create(ctx, dst+checksumSuffix, func(partial string) error {
+	return Create(ctx, dst+ChecksumSuffix, func(partial string) error {
 		return os.WriteFile(partial, fmt.Appendf(nil, "%s  %s\n", sum, filepath.Base(dst)), 0o600)
 	})
 }
 
 // CheckSum compares the backup at path with its checksum file.
 func CheckSum(ctx context.Context, path string) error {
-	data, err := os.ReadFile(path + checksumSuffix)
+	data, err := os.ReadFile(path + ChecksumSuffix)
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, err := os.Stat(path); err != nil {
 			return err
@@ -48,7 +49,7 @@ func CheckSum(ctx context.Context, path string) error {
 		return err
 	}
 	if got != want {
-		return fmt.Errorf("checksum mismatch: %s does not match %s%s, the file is damaged or was changed", path, filepath.Base(path), checksumSuffix)
+		return fmt.Errorf("checksum mismatch: %s does not match %s%s, the file is damaged or was changed", path, filepath.Base(path), ChecksumSuffix)
 	}
 	return nil
 }

@@ -59,7 +59,7 @@ func create(ctx context.Context, dst string, write func(partial string) error, c
 		err = publish(partial, dst)
 	}
 	if err != nil && checksum {
-		os.Remove(dst + checksumSuffix)
+		os.Remove(dst + ChecksumSuffix)
 	}
 	return err
 }
