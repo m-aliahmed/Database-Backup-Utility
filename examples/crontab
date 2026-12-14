@@ -1,2 +1,7 @@
 # Daily at 02:00. flock skips a run while the previous one is still going.
 0 2 * * * flock -n /tmp/dbbackup-shop.lock /usr/local/bin/dbbackup backup --config /etc/dbbackup/shop.yaml >>/var/lib/dbbackup/cron.log 2>&1
+
+# With database.incremental: true, use these two instead: a full backup on
+# Sunday and the changes on the other days.
+# 0 2 * * 0   flock -n /tmp/dbbackup-shop.lock /usr/local/bin/dbbackup backup --config /etc/dbbackup/shop.yaml >>/var/lib/dbbackup/cron.log 2>&1
+# 0 2 * * 1-6 flock -n /tmp/dbbackup-shop.lock /usr/local/bin/dbbackup backup --config /etc/dbbackup/shop.yaml --type incremental >>/var/lib/dbbackup/cron.log 2>&1

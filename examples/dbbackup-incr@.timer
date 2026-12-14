@@ -1,0 +1,11 @@
+# Monday to Saturday. Set dbbackup@.timer to run the full backup on Sunday.
+[Unit]
+Description=Incremental database backup (%i)
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 02:00:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. PostgreSQL servers can also be backed up incrementally. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
 
 ## Build
 
@@ -8,7 +8,7 @@ Requires Go 1.27.
 
     go build -o dbbackup ./cmd/dbbackup
 
-PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`. MySQL needs `mysql` and `mysqldump`. MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
+PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`, and for incremental backups `pg_basebackup` and `pg_combinebackup` (also found in `/usr/lib/postgresql/<version>/bin`). MySQL needs `mysql` and `mysqldump`. MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
 
 Tested with PostgreSQL 18, MySQL 8.4 and MongoDB 8.0 servers, and Database Tools 100.20.1. MariaDB is not supported.
 
@@ -56,7 +56,7 @@ Each config file describes one database. Relative paths are resolved against the
 ## Usage
 
     dbbackup test-connection --config dbbackup.yaml
-    dbbackup backup          --config dbbackup.yaml
+    dbbackup backup          --config dbbackup.yaml [--type full|incremental|differential]
     dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db.zst [--target copy.db] [--force] [--no-owner] [--table name]...
     dbbackup verify          --config dbbackup.yaml --file <backup>
     dbbackup list            --config dbbackup.yaml
@@ -88,6 +88,50 @@ A backup is written to a `.partial` file, flushed to disk and then renamed. Back
 
 SQLite needs temporary space for an uncompressed copy: in the backup directory during `backup` and `verify`, and next to the target when overwriting with `restore`.
 
+## Incremental and differential backups (PostgreSQL)
+
+For MySQL, SQLite and MongoDB only full backups exist so far.
+
+With `incremental: true` under `database`, backups are made with `pg_basebackup`. They differ from the ordinary ones:
+
+- They hold **the whole server**: every database, the roles and the settings in the data directory, not only `database.name`. Configuration files kept elsewhere, as Debian and Ubuntu do in `/etc/postgresql`, are not included.
+- Restoring builds a new data directory. It does not load into a running server, and `--table` cannot be used.
+- Every backup of this config is of this kind. For single-database dumps as well, use a second config with its own `storage.path`.
+
+The server must be PostgreSQL 17 or later, with client tools of the same major version, and without tablespaces:
+
+    ALTER SYSTEM SET summarize_wal = on;
+    SELECT pg_reload_conf();
+    ALTER ROLE backup_user REPLICATION;
+    -- and in pg_hba.conf, with the address of the backup machine:
+    -- host replication backup_user 10.0.0.5/32 scram-sha-256
+
+`test-connection` checks all of this except the `pg_hba.conf` line. A role with `REPLICATION` can copy the whole server, so protect its password and the backup files accordingly.
+
+    dbbackup backup --config dbbackup.yaml                        # full
+    dbbackup backup --config dbbackup.yaml --type incremental     # changes since the last backup
+    dbbackup backup --config dbbackup.yaml --type differential    # changes since the last full
+
+A full backup and those that build on it are a chain. The file name records the type and the parent, and `list` shows both; do not rename the files.
+
+If an incremental or differential backup is not possible, a full one is made instead, with a warning in the log and in Slack. This happens when there is no earlier full backup, part of the chain is missing, the server has discarded its record of the changes (kept for 10 days by default, `wal_summary_keep_time`), or **the server has been started since the parent backup was taken**. So the first backup after a restart is a full one.
+
+The last rule protects against PostgreSQL accepting an incremental backup on a server that was restored from an earlier point: in a test without it, the backup succeeded and restored to a corrupt database.
+
+### Restoring
+
+    dbbackup restore --config dbbackup.yaml --file <last backup wanted> --target ./restored
+
+`--file` is any backup in a chain; the ones before it are found beside it, on disk or in S3, and all checksums are checked first. `--target` must be a new or empty directory. Then stop PostgreSQL, move its data directory aside, put the restored one in its place, owned by the `postgres` user with mode `0700`, and start it. The next backup of it is a full one.
+
+`verify` checks the checksums of the whole chain and reads every archive. It does not combine them.
+
+### Space and size
+
+A backup needs free space in `storage.path` for an uncompressed copy of what it holds, which for a full backup is the whole server. A restore needs about twice the server's size beside `--target`.
+
+An incremental backup holds the changed pages and some transaction log. On a test server with a 307 MB database, a full backup was 127 MB and took 5 s; after changing 999 rows, the incremental was 1.2 MB and took under 1 s. In another test, without running `VACUUM (FREEZE)` after loading the data, the first incremental was almost as large as the full backup.
+
 ## Scheduling
 
 `dbbackup` has no scheduler of its own: systemd or cron runs `dbbackup backup`. Neither gives it your shell's environment, so use `password_file` or an environment file, and absolute paths for `storage.path`.
@@ -109,6 +153,14 @@ SQLite needs temporary space for an uncompressed copy: in the backup directory d
 
 The units were tested as user units (`systemctl --user`) with the paths changed; the steps above, as system units, have not been run.
 
+For incremental backups, also copy `dbbackup-incr@.service` and `dbbackup-incr@.timer`, enable `dbbackup-incr@shop.timer`, and move the full backup to Sundays with `sudo systemctl edit dbbackup@shop.timer`:
+
+    [Timer]
+    OnCalendar=
+    OnCalendar=Sun *-*-* 02:00:00
+
+These two files passed `systemd-analyze verify` but have not been run by a timer.
+
 ### cron
 
 See [examples/crontab](examples/crontab). `flock` skips a run while the previous one is still going. The command line was tested with an empty environment, not from cron itself.
@@ -126,6 +178,7 @@ Nothing is deleted unless the config says so:
 
 A backup is kept if either `keep_last` or `keep_days` covers it, so the example keeps at least 7 in the bucket, and more if more are under 30 days old. Age comes from the time in the file name.
 
+- A chain is kept or deleted as a whole: if a rule keeps one backup of it, all of it stays. `keep_last: 1` with a weekly full backup keeps the whole current week.
 - `backup` deletes old backups after the new one is stored. `prune` does it on its own, and `prune --dry-run` only prints what would go.
 - The newest backup is never deleted, and a failed backup deletes nothing.
 - With S3 configured, a local file is deleted only if the bucket holds a backup of the same name and size. A backup whose upload failed therefore stays, with a warning on every run. Keep at least as many in the bucket as on disk, or the extra local files are never deleted.
@@ -308,6 +361,7 @@ A backup whose upload failed is only on disk: `list` does not show it and no com
 ## Limitations
 
 - Checksums are not signatures; deliberate changes to a backup are not detected.
+- Incremental backups are for PostgreSQL only. A restored data directory has been started on a test server, not put in place of an installed one, and backups from a standby or across a timeline change have not been tried.
 - Users, roles and server-wide settings are not part of a backup.
 - MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
 - MongoDB: single servers only (no sharded clusters), no connection strings such as `mongodb+srv://`, and no TLS settings.
@@ -315,7 +369,7 @@ A backup whose upload failed is only on disk: `list` does not show it and no com
 - An `http://` S3 endpoint sends backups unencrypted.
 - TLS settings are left to the client tools' defaults.
 - If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL or MongoDB password file can remain in the temporary directory.
-- If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name, or a `.sha256` file with no backup beside it, can remain in the backup directory. They are safe to delete when no backup is running.
+- If the process is killed with SIGKILL or the machine loses power, files or directories with `.partial` in their name (for incremental backups and restores these can hold a full copy of the server), or a `.sha256` file with no backup beside it, can remain in the backup directory. They are safe to delete when no backup is running.
 - Backup names have one-second resolution. A second backup of the same database within the same second fails with "already exists".
 - Only tested on Linux.
 
