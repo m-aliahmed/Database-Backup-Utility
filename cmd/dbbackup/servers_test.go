@@ -55,7 +55,11 @@ func psql(t *testing.T, db, sql string) string {
 func pgDump(t *testing.T, db string) string {
 	t.Helper()
 	out := client(t, pgAdmin, "", "pg_dump", db)
-	return regexp.MustCompile(`(?m)^(--|\\(un)?restrict).*$`).ReplaceAllString(out, "")
+	return cleanDump(out)
+}
+
+func cleanDump(dump string) string {
+	return regexp.MustCompile(`(?m)^(--|\\(un)?restrict).*$`).ReplaceAllString(dump, "")
 }
 
 var mysqlAdmin = []string{"MYSQL_PWD=admin"}

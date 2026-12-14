@@ -173,6 +173,9 @@ func TestS3(t *testing.T) {
 	restored := filepath.Join(dir, "restored.db")
 	p.succeed("restore", "--file", url, "--target", restored)
 	same(t, "restored data", tableContents(t, restored), tableContents(t, db))
+	single := filepath.Join(dir, "single.db")
+	p.succeed("restore", "--file", url, "--target", single, "--table", "t")
+	same(t, "one table from S3", tableContents(t, single), tableContents(t, db))
 	if left := p.backups(); len(left) != 0 {
 		t.Errorf("downloads left behind: %v", left)
 	}
