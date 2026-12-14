@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 )
 
 // The password has characters that need escaping in option files.
@@ -189,6 +191,9 @@ func TestPostgres(t *testing.T) {
 
 	p.succeed("restore", "--file", backup, "--target", "dst")
 	same(t, "restored database", pgDump(t, "dst"), want)
+	p.checkBackup(backup)
+	p.fail("checksum mismatch", "restore", "--file", flipped(t, backup), "--target", "dst", "--force")
+	same(t, "database after damaged restore", pgDump(t, "dst"), want)
 
 	// A database that is not empty needs --force.
 	psql(t, "dst", "DELETE FROM orders; CREATE TABLE extra (x int)")
@@ -320,6 +325,18 @@ func TestMySQL(t *testing.T) {
 
 	p.succeed("restore", "--file", backup, "--target", "dst")
 	same(t, "restored database", mysqlDump(t, "dst"), want)
+	p.checkBackup(backup)
+	p.fail("checksum mismatch", "restore", "--file", flipped(t, backup), "--target", "dst", "--force")
+	same(t, "database after damaged restore", mysqlDump(t, "dst"), want)
+
+	// An uncompressed dump without a checksum, as made by earlier versions.
+	old := filepath.Join(t.TempDir(), "old.sql")
+	os.WriteFile(old, nil, 0o600)
+	if err := backupfile.Unpack(context.Background(), backup, old); err != nil {
+		t.Fatal(err)
+	}
+	p.succeed("restore", "--file", old, "--target", "dst", "--force")
+	same(t, "database restored from an old backup", mysqlDump(t, "dst"), want)
 
 	mysqlRun(t, "dst", "DELETE FROM orders; CREATE TABLE extra (x int)")
 	changed := mysqlDump(t, "dst")

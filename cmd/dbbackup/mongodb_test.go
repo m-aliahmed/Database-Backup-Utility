@@ -96,6 +96,9 @@ func TestMongoDB(t *testing.T) {
 	}
 	owner.succeed("restore", "--file", backup, "--target", "dst")
 	same(t, "restored database", mongoDump(t, "dst"), want)
+	backupAs.checkBackup(backup)
+	owner.fail("checksum mismatch", "restore", "--file", flipped(t, backup), "--target", "dst", "--force")
+	same(t, "database after damaged restore", mongoDump(t, "dst"), want)
 
 	// A failure while loading is reported: this user cannot create indexes.
 	mongoRun(t, "db.getSiblingDB('dst').dropDatabase()")
