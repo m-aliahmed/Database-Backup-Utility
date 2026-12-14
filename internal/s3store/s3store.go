@@ -162,6 +162,21 @@ func (s *Store) remove(ctx context.Context, key string) {
 	_, _ = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.config.Bucket), Key: aws.String(key)})
 }
 
+// Delete removes the backup at url and then its checksum file. In a bucket
+// with versioning, the old versions stay.
+func (s *Store) Delete(ctx context.Context, url string) error {
+	bucket, key, err := parse(url)
+	if err != nil {
+		return err
+	}
+	for _, k := range []string{key, key + backupfile.ChecksumSuffix} {
+		if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(k)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Download fetches the backup at url, with its checksum file if there is one,
 // into a temporary directory inside dir. The returned function removes it.
 func (s *Store) Download(ctx context.Context, url, dir string) (file string, cleanup func(), err error) {
