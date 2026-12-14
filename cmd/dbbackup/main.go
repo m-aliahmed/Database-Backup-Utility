@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/notify"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/s3store"
 )
 
@@ -36,6 +38,8 @@ const usage = `Usage:
                            [--table <name>]...
   dbbackup verify          --config <file> --file <backup>
   dbbackup list            --config <file>
+  dbbackup prune           --config <file> [--dry-run]
+  dbbackup test-notification --config <file>
   dbbackup version
   dbbackup help
 
@@ -78,7 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "version", "--version":
 		fmt.Fprintln(stdout, "dbbackup", version)
 		return exitOK
-	case "test-connection", "backup", "restore", "verify", "list":
+	case "test-connection", "backup", "restore", "verify", "list", "prune", "test-notification":
 	default:
 		fmt.Fprintf(stderr, "dbbackup: unknown command %q\n\n%s", command, usage)
 		return exitUsage
@@ -90,6 +94,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var file, target string
 	var opts restoreOptions
+	var dryRun bool
+	if command == "prune" {
+		flags.BoolVar(&dryRun, "dry-run", false, "print what would be deleted, and delete nothing")
+	}
 	needsFile := command == "restore" || command == "verify"
 	if needsFile {
 		flags.StringVar(&file, "file", "", "backup file (required)")
@@ -131,11 +139,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	if command == "test-notification" {
+		return testNotification(ctx, cfg, stderr)
+	}
+	// Set up early, so that a scheduled backup that cannot even start is
+	// reported.
+	var slack *notifier
+	if command == "backup" {
+		slack = newNotifier(cfg, slog.New(slog.NewTextHandler(stderr, nil)))
+	}
+	cannotStart := func(code int, err error) int {
+		fmt.Fprintln(stderr, "dbbackup:", err)
+		slack.backup(ctx, err, 0, nil)
+		return code
+	}
+
 	var store *s3store.Store
 	if s3 := cfg.Storage.S3; s3 != nil {
 		if store, err = s3store.New(ctx, s3store.Config(*s3)); err != nil {
-			fmt.Fprintln(stderr, "dbbackup:", err)
-			return exitUsage
+			return cannotStart(exitUsage, err)
 		}
 	}
 	if store == nil && strings.HasPrefix(file, s3store.Scheme) {
@@ -151,24 +173,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return exitOK
 	}
-	if command != "verify" {
+	if command != "verify" && command != "prune" {
 		if err := cfg.Database.LoadPassword(); err != nil {
-			fmt.Fprintln(stderr, "dbbackup:", err)
-			return exitUsage
+			return cannotStart(exitUsage, err)
 		}
+	}
+	if command == "prune" && cfg.Retention == (config.Retention{}) {
+		fmt.Fprintln(stderr, "dbbackup prune: the config has no retention rules")
+		return exitUsage
 	}
 
 	logOutput := stderr
 	if cfg.Log.File != "" {
 		f, err := os.OpenFile(cfg.Log.File, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
-			fmt.Fprintln(stderr, "dbbackup: log file:", err)
-			return exitFailed
+			return cannotStart(exitFailed, fmt.Errorf("log file: %w", err))
 		}
 		defer f.Close()
 		logOutput = io.MultiWriter(stderr, f)
 	}
 	log := slog.New(slog.NewTextHandler(logOutput, nil)).With("operation", command)
+	if slack != nil {
+		slack.log = log
+	}
 
 	db, defaultTarget := newEngine(cfg.Database, log)
 	if opts.noOwner && cfg.Database.Type != "postgres" {
@@ -205,7 +232,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "backup":
 		log.Info("started", "database", source)
-		result, err = backup(ctx, db, cfg.Storage.Path, store, stdout)
+		result, err = backup(ctx, log, cfg, db, store, stdout)
+	case "prune":
+		log.Info("started", "database", source, "dry_run", dryRun)
+		var deleted int
+		deleted, err = prune(ctx, log, cfg, store, "", dryRun, stdout)
+		result = []any{"deleted", deleted}
 	case "restore":
 		started := []any{"file", file, "database", target}
 		if len(opts.tables) > 0 {
@@ -243,15 +275,36 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = fmt.Errorf("%w: %w", interrupted, err)
 		}
 		log.Error("finished", "status", "failed", "duration", duration, "error", err)
+		slack.backup(ctx, err, duration, nil)
 		return code
 	}
 	log.Info("finished", append([]any{"status", "success", "duration", duration}, result...)...)
+	// A backup that worked stays a success if Slack cannot be reached.
+	slack.backup(ctx, nil, duration, result)
+	return exitOK
+}
+
+func testNotification(ctx context.Context, cfg config.Config, stderr io.Writer) int {
+	if cfg.Notifications.Slack == nil {
+		fmt.Fprintln(stderr, "dbbackup test-notification: the config has no notifications.slack")
+		return exitUsage
+	}
+	webhook, err := cfg.Notifications.Slack.Webhook()
+	if err == nil {
+		host, _ := os.Hostname()
+		err = notify.Slack(ctx, webhook, "Test message from dbbackup on "+host)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "dbbackup test-notification:", err)
+		return exitFailed
+	}
+	fmt.Fprintln(stderr, "test message sent")
 	return exitOK
 }
 
 // backup tests the database connection and the bucket first, so that a wrong
 // password or key is reported before the dump. It returns what to log.
-func backup(ctx context.Context, db engine, dir string, store *s3store.Store, stdout io.Writer) ([]any, error) {
+func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine, store *s3store.Store, stdout io.Writer) ([]any, error) {
 	if _, err := db.Test(ctx); err != nil {
 		return nil, fmt.Errorf("connection test: %w", err)
 	}
@@ -260,7 +313,7 @@ func backup(ctx context.Context, db engine, dir string, store *s3store.Store, st
 			return nil, fmt.Errorf("storage test: %w", err)
 		}
 	}
-	path, err := db.Backup(ctx, dir)
+	path, err := db.Backup(ctx, cfg.Storage.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +331,15 @@ func backup(ctx context.Context, db engine, dir string, store *s3store.Store, st
 	}
 	// The location alone on stdout lets scripts capture it.
 	fmt.Fprintln(stdout, location)
+
+	// Old backups go only after the new one is safely stored.
+	if cfg.Retention != (config.Retention{}) {
+		deleted, err := prune(ctx, log, cfg, store, filepath.Base(path), false, stdout)
+		if err != nil {
+			return nil, fmt.Errorf("the new backup is saved at %s, but deleting old backups failed: %w", location, err)
+		}
+		result = append(result, "deleted", deleted)
+	}
 	return result, nil
 }
 
