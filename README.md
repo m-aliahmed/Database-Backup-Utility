@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3.
 
 ## Build
 
@@ -170,6 +170,45 @@ The target name can differ from the one in the backup. `restore` stops at the fi
 
 With `--force`, the `system.js` collection of the target is replaced as a whole if the backup has one.
 
+## S3 storage
+
+    storage:
+      path: ./backups           # backups are built here, then uploaded
+      s3:
+        bucket: my-backups
+        prefix: shop            # optional
+        region: ap-south-1      # or from your AWS settings
+        endpoint: http://...    # only for S3-compatible servers, not AWS
+
+Credentials cannot be written in the config file. They are found the way the `aws` command finds them: environment variables, `~/.aws` (with `AWS_PROFILE`), or the IAM role of the machine. The bucket must exist.
+
+`backup` checks the bucket before dumping, builds and checks the file in `storage.path`, uploads it with its `.sha256` file, and compares the size the server reports. It prints the `s3://` address. **The local copy is kept**; nothing deletes old backups yet. If the upload fails, the command exits 1 and the local file is still there. Existing objects are not overwritten.
+
+With S3 configured, `list` shows the bucket, not the local directory. `verify` and `restore` accept an address:
+
+    dbbackup restore --config dbbackup.yaml --file s3://my-backups/shop/app_20261214T120600Z.db.zst --force
+
+The file is downloaded into `storage.path`, used and removed, so there must be free space for it.
+
+Permissions the tool needs:
+
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::my-backups"},
+        {"Effect": "Allow", "Resource": "arn:aws:s3:::my-backups/*",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload", "s3:DeleteObject"]}
+      ]
+    }
+
+`s3:DeleteObject` is only used to remove the checksum file after a failed upload. This policy has not been tried against AWS.
+
+Add a lifecycle rule to the bucket that aborts incomplete multipart uploads after a few days. A process that is killed with SIGKILL, or loses the network, cannot clean up its upload, and AWS charges for the stored parts.
+
+Tested with SeaweedFS 4.57 using keys from environment variables and from a profile, **not with AWS itself**. IAM roles and SSO profiles are untested.
+
+A backup whose upload failed is only on disk: `list` does not show it and no command uploads it later. Copy it and its `.sha256` file with `aws s3 cp`, or pass the local path to `verify` and `restore`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -186,6 +225,8 @@ With `--force`, the `system.js` collection of the target is replaced as a whole 
 - Users, roles and server-wide settings are not part of a backup.
 - MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
 - MongoDB: single servers only (no sharded clusters), no connection strings such as `mongodb+srv://`, and no TLS settings.
+- S3 storage has not been tested against AWS. Google Cloud Storage and Azure are not supported.
+- An `http://` S3 endpoint sends backups unencrypted.
 - TLS settings are left to the client tools' defaults.
 - If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL or MongoDB password file can remain in the temporary directory.
 - If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name, or a `.sha256` file with no backup beside it, can remain in the backup directory. They are safe to delete when no backup is running.
@@ -196,7 +237,7 @@ With `--force`, the `system.js` collection of the target is replaced as a whole 
 
     go test ./...
 
-This skips the PostgreSQL, MySQL and MongoDB tests. To run them:
+This skips the PostgreSQL, MySQL, MongoDB and S3 tests. To run them:
 
     docker compose -f compose.test.yaml up -d --wait
     DBBACKUP_TEST_SERVERS=1 go test -count=1 ./...
