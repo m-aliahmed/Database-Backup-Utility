@@ -22,6 +22,8 @@ type Command struct {
 	Args  []string
 	Env   []string // added to the current environment
 	Stdin io.Reader
+	// Stdout, if set, receives the output instead of it being returned.
+	Stdout io.Writer
 	// Quiet is for programs that write progress to stderr: it is not logged
 	// when they succeed.
 	Quiet bool
@@ -38,6 +40,11 @@ func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 	cmd.Stdin = c.Stdin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
+	var sink *recordingWriter
+	if c.Stdout != nil {
+		sink = &recordingWriter{w: c.Stdout}
+		cmd.Stdout = sink
+	}
 	cmd.Stderr = &stderr
 	// Give the program a chance to clean up before it is killed.
 	cmd.Cancel = func() error {
@@ -58,6 +65,11 @@ func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		// A failed write, such as a full disk, breaks the pipe to the program.
+		// The write error is the cause.
+		if sink != nil && sink.err != nil {
+			return "", fmt.Errorf("writing the output of %s: %w", c.Name, sink.err)
+		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && message != "" {
 			return "", fmt.Errorf("%s failed (%w): %s", c.Name, err, message)
@@ -68,6 +80,19 @@ func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 		log.Warn("tool wrote to stderr", "tool", c.Name, "message", message)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+type recordingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (r *recordingWriter) Write(p []byte) (int, error) {
+	n, err := r.w.Write(p)
+	if err != nil && r.err == nil {
+		r.err = err
+	}
+	return n, err
 }
 
 func oneLine(s string) string {

@@ -1,5 +1,5 @@
-// Package backupfile writes files that appear under their final name only
-// once they are complete.
+// Package backupfile handles backup files: writing them so that they appear
+// under their final name only once complete, compression, checksums and listing.
 package backupfile
 
 import (
@@ -19,7 +19,7 @@ func Name(dir, base, ext string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("backup directory: %w", err)
 	}
-	name := fmt.Sprintf("%s_%s%s", base, time.Now().UTC().Format("20060102T150405Z"), ext)
+	name := fmt.Sprintf("%s_%s%s", base, time.Now().UTC().Format(timeLayout), ext)
 	return filepath.Join(dir, name), nil
 }
 
@@ -27,19 +27,21 @@ func Name(dir, base, ext string) (string, error) {
 // gives the file its final name if write succeeds. An existing dst is never
 // replaced.
 func Create(ctx context.Context, dst string, write func(partial string) error) error {
-	// CreateTemp gives a unique name with mode 0600.
-	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".*.partial")
+	return create(ctx, dst, write, false)
+}
+
+// CreateBackup is Create for a backup: it also writes the checksum file, before
+// the backup gets its name, so that a finished backup always has one.
+func CreateBackup(ctx context.Context, dst string, write func(partial string) error) error {
+	return create(ctx, dst, write, true)
+}
+
+func create(ctx context.Context, dst string, write func(partial string) error, checksum bool) error {
+	partial, cleanup, err := Temp(filepath.Dir(dst), filepath.Base(dst))
 	if err != nil {
 		return err
 	}
-	partial, err := filepath.Abs(tmp.Name())
-	if err != nil {
-		return errors.Join(err, tmp.Close())
-	}
-	defer remove(partial)
-	if err := tmp.Close(); err != nil {
-		return err
-	}
+	defer cleanup()
 
 	if err := write(partial); err != nil {
 		return err
@@ -47,10 +49,35 @@ func Create(ctx context.Context, dst string, write func(partial string) error) e
 	if err := syncPath(partial, os.O_RDWR); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if checksum {
+		if err := writeChecksum(ctx, partial, dst); err != nil {
+			return err
+		}
 	}
-	return publish(partial, dst)
+	err = ctx.Err()
+	if err == nil {
+		err = publish(partial, dst)
+	}
+	if err != nil && checksum {
+		os.Remove(dst + checksumSuffix)
+	}
+	return err
+}
+
+// Temp creates an empty temporary file in dir, named after name and readable
+// only by this user. The returned function removes it.
+func Temp(dir, name string) (path string, cleanup func(), err error) {
+	// CreateTemp gives a unique name with mode 0600.
+	f, err := os.CreateTemp(dir, name+".*.partial")
+	if err != nil {
+		return "", nil, err
+	}
+	path, err = filepath.Abs(f.Name())
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+		return "", nil, err
+	}
+	return path, func() { remove(path) }, nil
 }
 
 // remove deletes the temporary file and the journals SQLite can leave beside
