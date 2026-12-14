@@ -55,7 +55,10 @@ func TestLoadErrors(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := Load(write(t, tc.content))
+			c, err := Load(write(t, tc.content))
+			if err == nil {
+				err = c.Database.LoadPassword()
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %v, want one containing %q", err, tc.want)
 			}
@@ -66,6 +69,9 @@ func TestLoadErrors(t *testing.T) {
 func TestLoadPassword(t *testing.T) {
 	t.Setenv("DBBACKUP_TEST_PASSWORD", "from env")
 	c, err := Load(write(t, "database: {type: postgres, name: a, password_env: DBBACKUP_TEST_PASSWORD}\nstorage: {path: b}\n"))
+	if err == nil {
+		err = c.Database.LoadPassword()
+	}
 	if err != nil || c.Database.Password != "from env" {
 		t.Errorf("password = %q, err %v", c.Database.Password, err)
 	}
@@ -75,6 +81,9 @@ func TestLoadPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err = Load(path)
+	if err == nil {
+		err = c.Database.LoadPassword()
+	}
 	if err != nil || c.Database.Password != " p w " {
 		t.Errorf("password = %q, err %v", c.Database.Password, err)
 	}

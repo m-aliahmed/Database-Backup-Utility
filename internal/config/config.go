@@ -34,7 +34,7 @@ type Database struct {
 	// AuthDatabase is where a MongoDB user is defined.
 	AuthDatabase string `yaml:"auth_database"`
 
-	// Password is read from PasswordEnv or PasswordFile by Load.
+	// Password is filled by LoadPassword.
 	Password string `yaml:"-"`
 }
 
@@ -74,11 +74,6 @@ func Load(path string) (Config, error) {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(dir, *p)
 		}
-	}
-
-	c.Database.Password, err = c.Database.readPassword()
-	if err != nil {
-		return c, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
 }
@@ -142,6 +137,14 @@ func CheckName(kind, name string) error {
 		return fmt.Errorf("%q must not start with \"-\" or contain \"=\" or a slash", name)
 	}
 	return nil
+}
+
+// LoadPassword reads the password. It is separate from Load because commands
+// that do not connect to a server work without it.
+func (db *Database) LoadPassword() error {
+	password, err := db.readPassword()
+	db.Password = password
+	return err
 }
 
 func (db Database) readPassword() (string, error) {

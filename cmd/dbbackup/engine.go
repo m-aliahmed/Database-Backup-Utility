@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/mongodb"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/mysql"
@@ -22,6 +23,22 @@ type engine interface {
 	Test(ctx context.Context) (string, error)
 	Backup(ctx context.Context, dir string) (string, error)
 	Restore(ctx context.Context, file, target string, opts restoreOptions) error
+	Verify(ctx context.Context, file string) error
+}
+
+// backupNames is what the backup files of the configured database are called:
+// their first part and the endings they can have.
+func backupNames(db config.Database) (string, []string) {
+	switch db.Type {
+	case "postgres":
+		return db.Name, []string{".dump"}
+	case "mysql":
+		return db.Name, []string{".sql" + backupfile.CompressedSuffix, ".sql"}
+	case "mongodb":
+		return db.Name, []string{".archive.gz"}
+	default:
+		return sqlite.Name(db.Path), []string{".db" + backupfile.CompressedSuffix, ".db"}
+	}
 }
 
 // newEngine returns the engine for the configured database and the target a
@@ -57,6 +74,10 @@ func (e sqliteEngine) Backup(ctx context.Context, dir string) (string, error) {
 
 func (e sqliteEngine) Restore(ctx context.Context, file, target string, opts restoreOptions) error {
 	return sqlite.Restore(ctx, file, target, opts.force)
+}
+
+func (e sqliteEngine) Verify(ctx context.Context, file string) error {
+	return sqlite.Verify(ctx, file)
 }
 
 type postgresEngine struct{ postgres.DB }

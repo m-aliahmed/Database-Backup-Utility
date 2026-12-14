@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
 )
 
@@ -28,6 +30,8 @@ const usage = `Usage:
   dbbackup test-connection --config <file>
   dbbackup backup          --config <file>
   dbbackup restore         --config <file> --file <backup> [--target <db>] [--force] [--no-owner]
+  dbbackup verify          --config <file> --file <backup>
+  dbbackup list            --config <file>
   dbbackup version
   dbbackup help
 
@@ -66,7 +70,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "version", "--version":
 		fmt.Fprintln(stdout, "dbbackup", version)
 		return exitOK
-	case "test-connection", "backup", "restore":
+	case "test-connection", "backup", "restore", "verify", "list":
 	default:
 		fmt.Fprintf(stderr, "dbbackup: unknown command %q\n\n%s", command, usage)
 		return exitUsage
@@ -78,8 +82,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var file, target string
 	var opts restoreOptions
+	needsFile := command == "restore" || command == "verify"
+	if needsFile {
+		flags.StringVar(&file, "file", "", "backup file (required)")
+	}
 	if command == "restore" {
-		flags.StringVar(&file, "file", "", "backup file to restore (required)")
 		flags.StringVar(&target, "target", "", "SQLite file or database name to restore into (default: the configured database)")
 		flags.BoolVar(&opts.force, "force", false, "restore even if the target exists or is not empty")
 		flags.BoolVar(&opts.noOwner, "no-owner", false, "PostgreSQL: give objects to the connecting user and skip grants")
@@ -98,8 +105,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case *configPath == "":
 		fmt.Fprintf(stderr, "dbbackup %s: --config is required\n", command)
 		return exitUsage
-	case command == "restore" && file == "":
-		fmt.Fprintln(stderr, "dbbackup restore: --file is required")
+	case needsFile && file == "":
+		fmt.Fprintf(stderr, "dbbackup %s: --file is required\n", command)
 		return exitUsage
 	}
 
@@ -107,6 +114,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "dbbackup:", err)
 		return exitUsage
+	}
+
+	// list only reads the storage directory, so it logs nothing.
+	if command == "list" {
+		if err := list(stdout, stderr, cfg); err != nil {
+			fmt.Fprintln(stderr, "dbbackup list:", err)
+			return exitFailed
+		}
+		return exitOK
+	}
+	if command != "verify" {
+		if err := cfg.Database.LoadPassword(); err != nil {
+			fmt.Fprintln(stderr, "dbbackup:", err)
+			return exitUsage
+		}
 	}
 
 	logOutput := stderr
@@ -164,7 +186,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "restore":
 		log.Info("started", "file", file, "database", target)
-		err = db.Restore(ctx, file, target, opts)
+		if _, err = checkSum(ctx, log, file); err == nil {
+			err = db.Restore(ctx, file, target, opts)
+		}
+	case "verify":
+		log.Info("started", "file", file)
+		var checksum string
+		if checksum, err = checkSum(ctx, log, file); err == nil {
+			err = db.Verify(ctx, file)
+			result = []any{"checksum", checksum}
+		}
 	}
 	duration := time.Since(start).Round(time.Millisecond)
 
@@ -190,4 +221,56 @@ func backup(ctx context.Context, db engine, dir string) (string, error) {
 		return "", fmt.Errorf("connection test: %w", err)
 	}
 	return db.Backup(ctx, dir)
+}
+
+// checkSum stops a damaged file from being used. Backups made before checksums
+// were added have none, and are only warned about.
+func checkSum(ctx context.Context, log *slog.Logger, file string) (string, error) {
+	err := backupfile.CheckSum(ctx, file)
+	if errors.Is(err, backupfile.ErrNoChecksum) {
+		log.Warn("no checksum file, so changes to the backup cannot be detected", "file", file)
+		return "missing", nil
+	}
+	return "ok", err
+}
+
+func list(stdout, stderr io.Writer, cfg config.Config) error {
+	name, extensions := backupNames(cfg.Database)
+	backups, unfinished, err := backupfile.List(cfg.Storage.Path, name, extensions)
+	if err != nil {
+		return err
+	}
+	if len(backups) == 0 {
+		fmt.Fprintf(stderr, "no backups of %s in %s\n", name, cfg.Storage.Path)
+	} else {
+		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "TAKEN (UTC)\tSIZE\tCHECKSUM\tFILE")
+		for _, b := range backups {
+			checksum := "yes"
+			if !b.Checksum {
+				checksum = "no"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", b.Taken.Format(time.DateTime), size(b.Size), checksum, b.Path)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+	if unfinished > 0 {
+		fmt.Fprintf(stderr, "%d unfinished .partial file(s) in %s, from a running or interrupted backup\n", unfinished, cfg.Storage.Path)
+	}
+	return nil
+}
+
+func size(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	value, prefix := float64(n)/unit, 0
+	for value >= unit && prefix < 3 {
+		value /= unit
+		prefix++
+	}
+	return fmt.Sprintf("%.1f %ciB", value, "KMGT"[prefix])
 }
