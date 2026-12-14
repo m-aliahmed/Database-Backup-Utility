@@ -37,3 +37,14 @@ services:
       test: ["CMD-SHELL", "mongosh --quiet --host $$(hostname) -u root -p admin --authenticationDatabase admin --eval 'db.adminCommand({ping:1})'"]
       interval: 2s
       retries: 60
+  s3:
+    image: chrislusf/seaweedfs:4.57
+    # Each bucket takes several volumes; the default limit is soon used up.
+    command: server -s3 -s3.config=/etc/s3.json -dir=/data -volume.max=100
+    ports: ["127.0.0.1:58333:8333"]
+    volumes: ["./testdata/seaweedfs-s3.json:/etc/s3.json:ro"]
+    tmpfs: ["/data"]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8333"]
+      interval: 2s
+      retries: 60

@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "test",
+      "credentials": [{ "accessKey": "testkey", "secretKey": "testsecret" }],
+      "actions": ["Admin", "Read", "Write", "List"]
+    }
+  ]
+}
