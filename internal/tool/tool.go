@@ -22,11 +22,16 @@ type Command struct {
 	Args  []string
 	Env   []string // added to the current environment
 	Stdin io.Reader
+	// Quiet is for programs that write progress to stderr: it is not logged
+	// when they succeed.
+	Quiet bool
+	// Summarize, if set, shortens stderr for an error message.
+	Summarize func(string) string
 }
 
 // Output runs the command and returns what it wrote to stdout. A non-zero
 // exit is an error carrying the program's stderr. Anything written to stderr
-// by a successful run is logged as a warning.
+// by a successful run is logged as a warning unless Quiet is set.
 func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
 	cmd.Env = append(os.Environ(), c.Env...)
@@ -44,7 +49,11 @@ func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 	cmd.WaitDelay = 10 * time.Second
 
 	err := cmd.Run()
-	message := oneLine(stderr.String())
+	output := stderr.String()
+	if err != nil && c.Summarize != nil {
+		output = c.Summarize(output)
+	}
+	message := oneLine(output)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -55,7 +64,7 @@ func (c Command) Output(ctx context.Context, log *slog.Logger) (string, error) {
 		}
 		return "", fmt.Errorf("%s failed: %w", c.Name, err)
 	}
-	if message != "" {
+	if message != "" && !c.Quiet {
 		log.Warn("tool wrote to stderr", "tool", c.Name, "message", message)
 	}
 	return strings.TrimSpace(stdout.String()), nil
@@ -69,8 +78,9 @@ func oneLine(s string) string {
 		}
 	}
 	out := strings.Join(lines, "; ")
+	// The cause can be at either end of a long output.
 	if len(out) > 1000 {
-		out = out[:1000] + "..."
+		out = out[:500] + " ... " + out[len(out)-500:]
 	}
 	return out
 }
