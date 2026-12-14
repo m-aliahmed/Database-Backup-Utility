@@ -162,6 +162,19 @@ func (s *Store) remove(ctx context.Context, key string) {
 	_, _ = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.config.Bucket), Key: aws.String(key)})
 }
 
+// Open reads the backup at url without storing it. Close it to stop.
+func (s *Store) Open(ctx context.Context, url string) (io.ReadCloser, error) {
+	bucket, key, err := parse(url)
+	if err != nil {
+		return nil, err
+	}
+	object, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", url, err)
+	}
+	return object.Body, nil
+}
+
 // Delete removes the backup at url and then its checksum file. In a bucket
 // with versioning, the old versions stay.
 func (s *Store) Delete(ctx context.Context, url string) error {
