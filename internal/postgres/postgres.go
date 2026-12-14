@@ -110,6 +110,8 @@ type RestoreOptions struct {
 	Force bool
 	// NoOwner gives all objects to the connecting user and skips grants.
 	NoOwner bool
+	// Tables, if set, restores only these.
+	Tables []string
 }
 
 // Restore loads the dump into the database called target in one transaction,
@@ -121,6 +123,9 @@ func (db DB) Restore(ctx context.Context, file, target string, opts RestoreOptio
 
 	if _, err := db.checkVersions(ctx, target); err != nil {
 		return err
+	}
+	if len(opts.Tables) > 0 {
+		return db.restoreTables(ctx, file, target, opts)
 	}
 	count, err := db.query(ctx, target, countObjects)
 	if err != nil {
