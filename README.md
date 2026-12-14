@@ -57,7 +57,9 @@ Each config file describes one database. Relative paths are resolved against the
 
     dbbackup test-connection --config dbbackup.yaml
     dbbackup backup          --config dbbackup.yaml
-    dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db [--target copy.db] [--force] [--no-owner]
+    dbbackup restore         --config dbbackup.yaml --file backups/app_20261214T120600Z.db.zst [--target copy.db] [--force] [--no-owner]
+    dbbackup verify          --config dbbackup.yaml --file <backup>
+    dbbackup list            --config dbbackup.yaml
     dbbackup version
     dbbackup help
 
@@ -69,9 +71,9 @@ Each config file describes one database. Relative paths are resolved against the
 
 | Database | Method | File | Checked before it gets its final name |
 |----------|--------|------|---------------------------------------|
-| SQLite | `VACUUM INTO` | `.db` | `PRAGMA integrity_check` |
-| PostgreSQL | `pg_dump --format=custom` | `.dump` | `pg_restore` reads the whole file |
-| MySQL | `mysqldump --single-transaction` | `.sql` | exit code and the closing `Dump completed` line |
+| SQLite | `VACUUM INTO`, then zstd | `.db.zst` | `PRAGMA integrity_check`, compressed file read back |
+| PostgreSQL | `pg_dump --format=custom` (compressed by `pg_dump`) | `.dump` | `pg_restore` reads the whole file |
+| MySQL | `mysqldump --single-transaction`, compressed with zstd as it arrives | `.sql.zst` | exit code and the closing `Dump completed` line |
 | MongoDB | `mongodump --archive --gzip` | `.archive.gz` | the whole file is decompressed and its collection list read |
 
 The application can keep running. A MongoDB backup is the exception in one respect: collections are copied one after another, so **writes made during the backup can leave collections out of step with each other**. Pause writes if they must match.
@@ -79,6 +81,22 @@ The application can keep running. A MongoDB backup is the exception in one respe
 `test-connection` and `backup` refuse a MongoDB database without collections, because MongoDB does not report a misspelled name and the backup would be empty.
 
 A backup is written to a `.partial` file, flushed to disk and then renamed. Backup files have mode `0600`.
+
+`zstd -d <file>` unpacks a `.zst` file by hand. On a 12-core machine, a 275 MB MySQL dump became 95 MB and a 256 MB SQLite database 102 MB; the backups took about 6 and 4 seconds. Results depend on the data and the machine.
+
+SQLite needs temporary space for an uncompressed copy: in the backup directory during `backup` and `verify`, and next to the target when overwriting with `restore`.
+
+## Checksums, verify and list
+
+Every backup gets a `<file>.sha256` file with its SHA-256, readable by `sha256sum -c` in the backup directory. Keep the two files together when copying or renaming.
+
+`restore` and `verify` compare the checksum first, so a damaged file is rejected before anything is changed. Backups without a `.sha256` file, such as those from earlier versions, are accepted with a warning.
+
+`verify` checks the checksum and then reads the backup (integrity check for SQLite, a full read of the dump or archive for the others). It needs no server or password. It does not restore into a database, so it does not prove that a restore will succeed.
+
+A checksum detects accidental damage. Someone who can change a backup can also change its checksum.
+
+`list` shows the backups of the configured database in `storage.path`, newest first, and counts unfinished `.partial` files.
 
 ## Permissions
 
@@ -157,20 +175,20 @@ With `--force`, the `system.js` collection of the target is replaced as a whole 
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Backup or restore failed |
+| 1 | The operation failed |
 | 2 | Invalid command line or configuration |
 | 130 | Stopped by SIGINT |
 | 143 | Stopped by SIGTERM |
 
 ## Limitations
 
-- There are no checksums yet. A backup file changed after it was made is not always detected.
+- Checksums are not signatures; deliberate changes to a backup are not detected.
 - Users, roles and server-wide settings are not part of a backup.
 - MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
 - MongoDB: single servers only (no sharded clusters), no connection strings such as `mongodb+srv://`, and no TLS settings.
 - TLS settings are left to the client tools' defaults.
 - If `dbbackup` is killed with SIGKILL, the client tool keeps running, and a MySQL or MongoDB password file can remain in the temporary directory.
-- If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name can remain in the backup directory. They are safe to delete when no backup is running.
+- If the process is killed with SIGKILL or the machine loses power, files with `.partial` in their name, or a `.sha256` file with no backup beside it, can remain in the backup directory. They are safe to delete when no backup is running.
 - Backup names have one-second resolution. A second backup of the same database within the same second fails with "already exists".
 - Only tested on Linux.
 
