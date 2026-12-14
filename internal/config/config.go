@@ -17,6 +17,34 @@ type Config struct {
 	Database Database `yaml:"database"`
 	Storage  Storage  `yaml:"storage"`
 	Log      Log      `yaml:"log"`
+	// Nothing is deleted unless Retention says so.
+	Retention     Retention     `yaml:"retention"`
+	Notifications Notifications `yaml:"notifications"`
+}
+
+// Retention has separate rules for storage.path and for the bucket.
+type Retention struct {
+	Local *Keep `yaml:"local"`
+	S3    *Keep `yaml:"s3"`
+}
+
+// Keep says which backups to keep: those that either rule covers.
+type Keep struct {
+	Last int `yaml:"keep_last"`
+	Days int `yaml:"keep_days"`
+}
+
+type Notifications struct {
+	Slack *Slack `yaml:"slack"`
+}
+
+// Slack reads the webhook address like a password, because anyone who has it
+// can post.
+type Slack struct {
+	WebhookEnv  string `yaml:"webhook_env"`
+	WebhookFile string `yaml:"webhook_file"`
+	// On is "failure", the default, or "always".
+	On string `yaml:"on"`
 }
 
 type Database struct {
@@ -80,7 +108,11 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	for _, p := range []*string{&c.Database.Path, &c.Database.PasswordFile, &c.Storage.Path, &c.Log.File} {
+	paths := []*string{&c.Database.Path, &c.Database.PasswordFile, &c.Storage.Path, &c.Log.File}
+	if slack := c.Notifications.Slack; slack != nil {
+		paths = append(paths, &slack.WebhookFile)
+	}
+	for _, p := range paths {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(dir, *p)
 		}
@@ -140,6 +172,22 @@ func (c Config) validate() error {
 			return errors.New("storage.s3.endpoint must start with http:// or https://")
 		}
 	}
+	if c.Retention.S3 != nil && c.Storage.S3 == nil {
+		return errors.New("retention.s3 needs storage.s3")
+	}
+	for name, keep := range map[string]*Keep{"retention.local": c.Retention.Local, "retention.s3": c.Retention.S3} {
+		if keep != nil && (keep.Last < 0 || keep.Days < 0 || keep.Last == 0 && keep.Days == 0) {
+			return fmt.Errorf("%s needs keep_last or keep_days of 1 or more", name)
+		}
+	}
+	if slack := c.Notifications.Slack; slack != nil {
+		if (slack.WebhookEnv == "") == (slack.WebhookFile == "") {
+			return errors.New("notifications.slack needs webhook_env or webhook_file, one of them")
+		}
+		if slack.On != "" && slack.On != "failure" && slack.On != "always" {
+			return fmt.Errorf("notifications.slack.on %q must be failure or always", slack.On)
+		}
+	}
 	return nil
 }
 
@@ -166,27 +214,34 @@ func CheckName(kind, name string) error {
 // LoadPassword reads the password. It is separate from Load because commands
 // that do not connect to a server work without it.
 func (db *Database) LoadPassword() error {
-	password, err := db.readPassword()
+	password, err := readSecret("password", db.PasswordEnv, db.PasswordFile)
 	db.Password = password
 	return err
 }
 
-func (db Database) readPassword() (string, error) {
+// Webhook reads the webhook address.
+func (s Slack) Webhook() (string, error) {
+	return readSecret("webhook", s.WebhookEnv, s.WebhookFile)
+}
+
+// readSecret reads from the environment variable or the file, whichever is
+// named, and returns nothing if neither is.
+func readSecret(what, env, file string) (string, error) {
 	switch {
-	case db.PasswordEnv != "":
-		value := os.Getenv(db.PasswordEnv)
+	case env != "":
+		value := os.Getenv(env)
 		if value == "" {
-			return "", fmt.Errorf("environment variable %s is not set", db.PasswordEnv)
+			return "", fmt.Errorf("environment variable %s is not set", env)
 		}
 		return value, nil
-	case db.PasswordFile != "":
-		data, err := os.ReadFile(db.PasswordFile)
+	case file != "":
+		data, err := os.ReadFile(file)
 		if err != nil {
-			return "", fmt.Errorf("password file: %w", err)
+			return "", fmt.Errorf("%s file: %w", what, err)
 		}
 		value := strings.TrimRight(string(data), "\r\n")
 		if value == "" || strings.ContainsAny(value, "\r\n") {
-			return "", fmt.Errorf("password file %s must contain one line", db.PasswordFile)
+			return "", fmt.Errorf("%s file %s must contain one line", what, file)
 		}
 		return value, nil
 	}

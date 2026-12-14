@@ -100,3 +100,32 @@ func TestLoadS3Prefix(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRetentionAndSlack(t *testing.T) {
+	const base = "database: {type: sqlite, path: a.db}\nstorage: {path: out}\n"
+	for content, want := range map[string]string{
+		"retention: {local: {}}":                              "keep_last or keep_days",
+		"retention: {local: {keep_last: -1}}":                 "keep_last or keep_days",
+		"retention: {local: {keep_lats: 1}}":                  "keep_lats",
+		"retention: {s3: {keep_last: 1}}":                     "needs storage.s3",
+		"notifications: {slack: {}}":                          "webhook_env or webhook_file",
+		"notifications: {slack: {webhook: http://x}}":         "webhook",
+		"notifications: {slack: {webhook_env: A, on: never}}": "failure or always",
+	} {
+		if _, err := Load(write(t, base+content+"\n")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error %v, want %q", content, err, want)
+		}
+	}
+
+	path := write(t, base+"notifications: {slack: {webhook_file: hook}}\n")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "hook"), []byte("https://example.invalid/x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Notifications.Slack.Webhook(); err != nil || got != "https://example.invalid/x" {
+		t.Errorf("webhook %q, %v", got, err)
+	}
+}
