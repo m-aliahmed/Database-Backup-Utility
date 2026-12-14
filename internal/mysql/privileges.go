@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 )
 
 // grants is what SHOW GRANTS reports for one database.
@@ -135,12 +136,12 @@ func scanDump(r io.Reader) (objects, error) {
 // checkRestorePrivileges finds, before anything is changed, the permission
 // errors that would otherwise stop the restore half way.
 func (db DB) checkRestorePrivileges(ctx context.Context, file, target string) error {
-	f, err := os.Open(file)
+	f, err := backupfile.Open(file)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	found, err := scanDump(f)
+	found, err := scanDump(backupfile.WithContext(ctx, f))
 	if err != nil {
 		return fmt.Errorf("backup file: %w", err)
 	}

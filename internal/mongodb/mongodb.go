@@ -80,7 +80,7 @@ func (db DB) Backup(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = backupfile.Create(ctx, dst, func(partial string) error {
+	err = backupfile.CreateBackup(ctx, dst, func(partial string) error {
 		err := db.run(ctx, "mongodump", "--db="+db.Name, "--archive="+partial, "--gzip")
 		if err != nil {
 			if strings.Contains(err.Error(), "Unauthorized") {
@@ -95,6 +95,12 @@ func (db DB) Backup(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	return dst, nil
+}
+
+// Verify reads the whole archive, which fails if it is truncated or damaged.
+func (db DB) Verify(_ context.Context, file string) error {
+	_, err := readArchive(file)
+	return err
 }
 
 // Restore loads the archive into the database called target. MongoDB cannot

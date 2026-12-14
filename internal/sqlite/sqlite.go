@@ -45,50 +45,67 @@ func Test(ctx context.Context, path string) (string, error) {
 	return "SQLite " + version, nil
 }
 
-// Backup writes a snapshot of the database at src into dir and returns the
-// path of the new file. The file appears under its final name only after it
-// has passed an integrity check.
+// Name is what backups of the database at path are called.
+func Name(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+}
+
+// Backup writes a compressed snapshot of the database at src into dir and
+// returns the path of the new file. The snapshot is checked for integrity and
+// needs temporary space in dir for an uncompressed copy.
 func Backup(ctx context.Context, src, dir string) (string, error) {
 	if err := checkDatabaseFile(src); err != nil {
 		return "", fmt.Errorf("source database: %w", err)
 	}
-	base := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
-	dst, err := backupfile.Name(dir, base, ".db")
+	dst, err := backupfile.Name(dir, Name(src), ".db"+backupfile.CompressedSuffix)
 	if err != nil {
 		return "", err
 	}
-	if err := snapshot(ctx, src, dst); err != nil {
+	err = backupfile.CreateBackup(ctx, dst, func(partial string) error {
+		plain, cleanup, err := backupfile.Temp(dir, filepath.Base(dst))
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		if err := snapshot(ctx, src, plain); err != nil {
+			return err
+		}
+		if err := backupfile.CompressFile(ctx, plain, partial); err != nil {
+			return err
+		}
+		return checkCompressed(ctx, partial, plain)
+	})
+	if err != nil {
 		return "", err
 	}
 	return dst, nil
 }
 
+// Verify checks that the backup holds an intact database. A compressed backup
+// is unpacked next to itself for the check.
+func Verify(ctx context.Context, backup string) error {
+	plain, cleanup, err := unpack(ctx, backup, filepath.Dir(backup))
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return checkDatabase(ctx, plain)
+}
+
 // Restore loads the backup file into target. An existing target is replaced
 // only when force is set.
 func Restore(ctx context.Context, backup, target string, force bool) error {
-	if err := checkDatabaseFile(backup); err != nil {
+	backupInfo, err := os.Stat(backup)
+	if err != nil {
 		return fmt.Errorf("backup file: %w", err)
-	}
-	if err := integrityCheck(ctx, backup); err != nil {
-		return fmt.Errorf("backup file %s: %w", backup, err)
 	}
 
 	targetInfo, err := os.Stat(target)
 	if errors.Is(err, fs.ErrNotExist) {
-		// SQLite would replay a leftover journal or WAL into the new file.
-		for _, suffix := range sidecars {
-			if _, err := os.Lstat(target + suffix); err == nil {
-				return fmt.Errorf("%s exists without its database; move it away before restoring", target+suffix)
-			}
-		}
-		return snapshot(ctx, backup, target)
+		return restoreNew(ctx, backup, target)
 	}
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
-	}
-	backupInfo, err := os.Stat(backup)
-	if err != nil {
-		return fmt.Errorf("backup file: %w", err)
 	}
 	if os.SameFile(targetInfo, backupInfo) {
 		return errors.New("target and backup file are the same file")
@@ -96,28 +113,116 @@ func Restore(ctx context.Context, backup, target string, force bool) error {
 	if !force {
 		return fmt.Errorf("%s already exists; use --force to overwrite it", target)
 	}
-	return overwrite(ctx, backup, target)
+
+	plain, cleanup, err := unpack(ctx, backup, filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := checkDatabase(ctx, plain); err != nil {
+		return err
+	}
+	return overwrite(ctx, plain, target)
 }
 
-// snapshot copies the database at src to a new file at dst with VACUUM INTO,
-// which reads one consistent state even while other processes are writing.
-func snapshot(ctx context.Context, src, dst string) error {
-	return backupfile.Create(ctx, dst, func(partial string) error {
-		db, err := open(src, "rw")
-		if err != nil {
+func restoreNew(ctx context.Context, backup, target string) error {
+	// SQLite would replay a leftover journal or WAL into the new file.
+	for _, suffix := range sidecars {
+		if _, err := os.Lstat(target + suffix); err == nil {
+			return fmt.Errorf("%s exists without its database; move it away before restoring", target+suffix)
+		}
+	}
+	compressed, err := backupfile.Compressed(backup)
+	if err != nil {
+		return fmt.Errorf("backup file: %w", err)
+	}
+	return backupfile.Create(ctx, target, func(partial string) error {
+		if compressed {
+			if err := backupfile.Unpack(ctx, backup, partial); err != nil {
+				return fmt.Errorf("backup file %s: %w", backup, err)
+			}
+			return checkDatabase(ctx, partial)
+		}
+		// An uncompressed file may have a WAL beside it, which a plain copy
+		// would lose.
+		if err := checkDatabase(ctx, backup); err != nil {
 			return err
 		}
-		defer db.Close()
-
-		// VACUUM INTO accepts an existing file as long as it is empty.
-		if _, err := db.ExecContext(ctx, "VACUUM INTO ?", partial); err != nil {
-			return fmt.Errorf("snapshot of %s: %w", src, err)
-		}
-		if err := integrityCheck(ctx, partial); err != nil {
-			return fmt.Errorf("new copy of %s: %w", src, err)
-		}
-		return nil
+		return snapshot(ctx, backup, partial)
 	})
+}
+
+// unpack returns the path of an uncompressed copy of the backup, which is the
+// backup itself if it is not compressed.
+func unpack(ctx context.Context, backup, dir string) (string, func(), error) {
+	compressed, err := backupfile.Compressed(backup)
+	if err != nil {
+		return "", nil, fmt.Errorf("backup file: %w", err)
+	}
+	if !compressed {
+		return backup, func() {}, nil
+	}
+	plain, cleanup, err := backupfile.Temp(dir, filepath.Base(backup))
+	if err != nil {
+		return "", nil, err
+	}
+	if err := backupfile.Unpack(ctx, backup, plain); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("backup file %s: %w", backup, err)
+	}
+	return plain, cleanup, nil
+}
+
+func checkDatabase(ctx context.Context, path string) error {
+	if err := checkDatabaseFile(path); err != nil {
+		return fmt.Errorf("backup file: %w", err)
+	}
+	if err := integrityCheck(ctx, path); err != nil {
+		return fmt.Errorf("backup file %s: %w", path, err)
+	}
+	return nil
+}
+
+// checkCompressed reads the compressed file back and compares its length with
+// the snapshot it was made from.
+func checkCompressed(ctx context.Context, compressed, plain string) error {
+	info, err := os.Stat(plain)
+	if err != nil {
+		return err
+	}
+	r, err := backupfile.Open(compressed)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	n, err := io.Copy(io.Discard, backupfile.WithContext(ctx, r))
+	if err != nil {
+		return fmt.Errorf("reading back the compressed backup: %w", err)
+	}
+	if n != info.Size() {
+		return fmt.Errorf("compressed backup holds %d bytes, not %d", n, info.Size())
+	}
+	return nil
+}
+
+// snapshot writes a copy of the database at src into the empty file dst with
+// VACUUM INTO, which reads one consistent state even while other processes are
+// writing.
+func snapshot(ctx context.Context, src, dst string) error {
+	db, err := open(src, "rw")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	// VACUUM INTO accepts an existing file as long as it is empty.
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", dst); err != nil {
+		return fmt.Errorf("snapshot of %s: %w", src, err)
+	}
+	if err := integrityCheck(ctx, dst); err != nil {
+		return fmt.Errorf("new copy of %s: %w", src, err)
+	}
+	return nil
 }
 
 // overwrite replaces the contents of an existing database through SQLite's

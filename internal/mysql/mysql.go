@@ -49,19 +49,15 @@ func (db DB) Backup(ctx context.Context, dir string) (string, error) {
 	if err := db.checkBackupPrivileges(ctx); err != nil {
 		return "", err
 	}
-	dst, err := backupfile.Name(dir, db.Name, ".sql")
+	dst, err := backupfile.Name(dir, db.Name, ".sql"+backupfile.CompressedSuffix)
 	if err != nil {
 		return "", err
 	}
-	err = backupfile.Create(ctx, dst, func(partial string) error {
-		err := db.run(ctx, "mysqldump", nil,
-			"--single-transaction", "--routines", "--events", "--triggers",
-			"--hex-blob", "--no-tablespaces", "--set-gtid-purged=OFF",
-			"--default-character-set=utf8mb4", "--result-file="+partial, db.Name)
-		if err != nil {
+	err = backupfile.CreateBackup(ctx, dst, func(partial string) error {
+		if err := db.dump(ctx, partial); err != nil {
 			return err
 		}
-		return checkComplete(partial)
+		return checkComplete(ctx, partial)
 	})
 	if err != nil {
 		return "", err
@@ -69,10 +65,40 @@ func (db DB) Backup(ctx context.Context, dir string) (string, error) {
 	return dst, nil
 }
 
+// dump compresses the output of mysqldump into the file at path as it arrives.
+func (db DB) dump(ctx context.Context, path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	z, err := backupfile.Compress(f)
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	err = db.with(func(args []string) error {
+		args = append(args,
+			"--single-transaction", "--routines", "--events", "--triggers",
+			"--hex-blob", "--no-tablespaces", "--set-gtid-purged=OFF",
+			"--default-character-set=utf8mb4", db.Name)
+		_, err := tool.Command{Name: "mysqldump", Args: args, Stdout: z}.Output(ctx, db.Log)
+		return err
+	})
+	// Closing writes the end of the stream, so its error matters too.
+	if closeErr := z.Close(); err == nil {
+		err = closeErr
+	}
+	return errors.Join(err, f.Close())
+}
+
+// Verify reads the whole dump, which fails if it is truncated or damaged.
+func (db DB) Verify(ctx context.Context, file string) error {
+	return checkComplete(ctx, file)
+}
+
 // Restore loads the dump into the database called target. MySQL cannot roll
 // back table changes, so a failure part way leaves the database half restored.
 func (db DB) Restore(ctx context.Context, file, target string, force bool) error {
-	if err := checkComplete(file); err != nil {
+	if err := checkComplete(ctx, file); err != nil {
 		return fmt.Errorf("backup file: %w", err)
 	}
 
@@ -88,7 +114,7 @@ func (db DB) Restore(ctx context.Context, file, target string, force bool) error
 		return err
 	}
 
-	f, err := os.Open(file)
+	f, err := backupfile.Open(file)
 	if err != nil {
 		return err
 	}
@@ -102,24 +128,34 @@ func (db DB) Restore(ctx context.Context, file, target string, force bool) error
 	return nil
 }
 
-func checkComplete(file string) error {
-	f, err := os.Open(file)
+// checkComplete reads the whole dump and looks for the closing line.
+func checkComplete(ctx context.Context, file string) error {
+	incomplete := func(err error) error {
+		return fmt.Errorf("%s is not a complete mysqldump file: %w", file, err)
+	}
+	f, err := backupfile.Open(file)
 	if err != nil {
-		return err
+		return incomplete(err)
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
+	var end tail
+	if _, err := io.Copy(&end, backupfile.WithContext(ctx, f)); err != nil {
+		return incomplete(err)
 	}
-	tail := make([]byte, min(info.Size(), 200))
-	if _, err := f.ReadAt(tail, info.Size()-int64(len(tail))); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	if !bytes.Contains(tail, []byte(trailer)) {
-		return fmt.Errorf("%s is not a complete mysqldump file", file)
+	if !bytes.Contains(end, []byte(trailer)) {
+		return incomplete(errors.New("the closing line is missing"))
 	}
 	return nil
+}
+
+// tail keeps the last bytes written to it.
+type tail []byte
+
+func (t *tail) Write(p []byte) (int, error) {
+	const size = 200
+	*t = append(*t, p[max(0, len(p)-size):]...)
+	*t = (*t)[max(0, len(*t)-size):]
+	return len(p), nil
 }
 
 func (db DB) query(ctx context.Context, name, sql string) (string, error) {

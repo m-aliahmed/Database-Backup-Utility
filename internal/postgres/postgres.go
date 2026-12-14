@@ -91,12 +91,12 @@ func (db DB) Backup(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = backupfile.Create(ctx, dst, func(partial string) error {
+	err = backupfile.CreateBackup(ctx, dst, func(partial string) error {
 		_, err := db.command("pg_dump", db.Name, "--no-password", "--format=custom", "--file="+partial).Output(ctx, db.Log)
 		if err != nil {
 			return err
 		}
-		return db.verify(ctx, partial)
+		return db.Verify(ctx, partial)
 	})
 	if err != nil {
 		return "", err
@@ -115,7 +115,7 @@ type RestoreOptions struct {
 // Restore loads the dump into the database called target in one transaction,
 // so a failure leaves the database as it was.
 func (db DB) Restore(ctx context.Context, file, target string, opts RestoreOptions) error {
-	if err := db.verify(ctx, file); err != nil {
+	if err := db.Verify(ctx, file); err != nil {
 		return fmt.Errorf("backup file: %w", err)
 	}
 
@@ -145,8 +145,8 @@ func (db DB) Restore(ctx context.Context, file, target string, opts RestoreOptio
 	return err
 }
 
-// verify reads the whole dump, which fails if it is truncated or damaged.
-func (db DB) verify(ctx context.Context, file string) error {
+// Verify reads the whole dump, which fails if it is truncated or damaged.
+func (db DB) Verify(ctx context.Context, file string) error {
 	if _, err := os.Stat(file); err != nil {
 		return err
 	}

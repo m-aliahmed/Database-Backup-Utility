@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 )
 
 var ctx = context.Background()
@@ -193,7 +195,12 @@ func TestBackupWhileWriting(t *testing.T) {
 				t.Fatalf("writer failed during backup: %v", writeErr)
 			}
 
-			copyDB := openRW(t, backup)
+			plain := filepath.Join(dir, "plain.db")
+			os.WriteFile(plain, nil, 0o600)
+			if err := backupfile.Unpack(ctx, backup, plain); err != nil {
+				t.Fatal(err)
+			}
+			copyDB := openRW(t, plain)
 			var a, b int
 			if err := copyDB.QueryRow("SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)").Scan(&a, &b); err != nil {
 				t.Fatal(err)
@@ -254,14 +261,37 @@ func TestRestoreFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := dump(t, src)
+	if err := Verify(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backups made before compression are plain database files.
+	plain := filepath.Join(dir, "plain.db")
+	os.WriteFile(plain, nil, 0o600)
+	if err := backupfile.Unpack(ctx, backup, plain); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "from-old.db")
+	if err := Restore(ctx, plain, old, false); err != nil || dump(t, old) != want {
+		t.Fatalf("restore of an uncompressed backup to a new path: %v", err)
+	}
+	if err := Restore(ctx, plain, old, true); err != nil || dump(t, old) != want {
+		t.Fatalf("restore of an uncompressed backup over a database: %v", err)
+	}
+	database, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	damaged := map[string][]byte{
-		"empty":           nil,
-		"header only":     data[:100],
-		"half":            data[:len(data)/2],
-		"one page short":  data[:len(data)-4096],
-		"cut within page": data[:len(data)-100],
-		"not sqlite":      []byte("hello"),
+		"plain, header only":     database[:100],
+		"plain, half":            database[:len(database)/2],
+		"plain, one page short":  database[:len(database)-4096],
+		"plain, cut within page": database[:len(database)-100],
+		"empty":                  nil,
+		"compressed, half":       data[:len(data)/2],
+		"compressed, short":      data[:len(data)-1],
+		"not sqlite":             []byte("hello"),
 	}
 	for name, content := range damaged {
 		t.Run(name, func(t *testing.T) {
@@ -270,6 +300,9 @@ func TestRestoreFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			fresh := filepath.Join(dir, "fresh.db")
+			if err := Verify(ctx, bad); err == nil {
+				t.Error("verify succeeded")
+			}
 			if err := Restore(ctx, bad, fresh, false); err == nil {
 				t.Error("restore to a new path succeeded")
 			}
