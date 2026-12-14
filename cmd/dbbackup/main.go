@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
-	"github.com/m-aliahmed/Database-Backup-Utility/internal/sqlite"
 )
 
 const (
@@ -26,8 +25,9 @@ const (
 var version = "dev"
 
 const usage = `Usage:
-  dbbackup backup  --config <file>
-  dbbackup restore --config <file> --file <backup> [--target <path>] [--force]
+  dbbackup test-connection --config <file>
+  dbbackup backup          --config <file>
+  dbbackup restore         --config <file> --file <backup> [--target <db>] [--force] [--no-owner]
   dbbackup version
   dbbackup help
 
@@ -66,7 +66,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "version", "--version":
 		fmt.Fprintln(stdout, "dbbackup", version)
 		return exitOK
-	case "backup", "restore":
+	case "test-connection", "backup", "restore":
 	default:
 		fmt.Fprintf(stderr, "dbbackup: unknown command %q\n\n%s", command, usage)
 		return exitUsage
@@ -77,11 +77,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	configPath := flags.String("config", "", "path to the YAML config file (required)")
 
 	var file, target string
-	var force bool
+	var opts restoreOptions
 	if command == "restore" {
 		flags.StringVar(&file, "file", "", "backup file to restore (required)")
-		flags.StringVar(&target, "target", "", "database to restore into (default: database.path from the config)")
-		flags.BoolVar(&force, "force", false, "overwrite the target if it exists")
+		flags.StringVar(&target, "target", "", "SQLite file or database name to restore into (default: the configured database)")
+		flags.BoolVar(&opts.force, "force", false, "restore even if the target exists or is not empty")
+		flags.BoolVar(&opts.noOwner, "no-owner", false, "PostgreSQL: give objects to the connecting user and skip grants")
 	}
 
 	if err := flags.Parse(args); err != nil {
@@ -120,16 +121,39 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	log := slog.New(slog.NewTextHandler(logOutput, nil)).With("operation", command)
 
+	db, defaultTarget := newEngine(cfg.Database, log)
+	if opts.noOwner && cfg.Database.Type != "postgres" {
+		fmt.Fprintln(stderr, "dbbackup restore: --no-owner is for PostgreSQL only")
+		return exitUsage
+	}
 	if target == "" {
-		target = cfg.Database.Path
+		target = defaultTarget
+	} else if cfg.Database.Type != "sqlite" {
+		if err := config.CheckName(target); err != nil {
+			fmt.Fprintln(stderr, "dbbackup restore: --target", err)
+			return exitUsage
+		}
+	}
+	// What the logs call the configured database.
+	source := cfg.Database.Path
+	if source == "" {
+		source = cfg.Database.Name
 	}
 
 	start := time.Now()
 	var result []any
-	if command == "backup" {
-		log.Info("started", "database", cfg.Database.Path)
+	switch command {
+	case "test-connection":
+		log.Info("started", "database", source)
+		var server string
+		server, err = db.Test(ctx)
+		if err == nil {
+			result = []any{"server", server}
+		}
+	case "backup":
+		log.Info("started", "database", source)
 		var path string
-		path, err = sqlite.Backup(ctx, cfg.Database.Path, cfg.Storage.Path)
+		path, err = backup(ctx, db, cfg.Storage.Path)
 		if err == nil {
 			result = []any{"file", path}
 			if info, statErr := os.Stat(path); statErr == nil {
@@ -138,9 +162,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			// The path alone on stdout lets scripts capture it.
 			fmt.Fprintln(stdout, path)
 		}
-	} else {
+	case "restore":
 		log.Info("started", "file", file, "database", target)
-		err = sqlite.Restore(ctx, file, target, force)
+		err = db.Restore(ctx, file, target, opts)
 	}
 	duration := time.Since(start).Round(time.Millisecond)
 
@@ -149,11 +173,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		var interrupted signalError
 		if errors.As(context.Cause(ctx), &interrupted) {
 			code = 128 + int(interrupted.sig)
-			err = interrupted
+			// Keeps warnings such as "may be partly restored".
+			err = fmt.Errorf("%w: %w", interrupted, err)
 		}
 		log.Error("finished", "status", "failed", "duration", duration, "error", err)
 		return code
 	}
 	log.Info("finished", append([]any{"status", "success", "duration", duration}, result...)...)
 	return exitOK
+}
+
+// backup tests the connection first, so that a wrong password or a stopped
+// server is reported before any file is created.
+func backup(ctx context.Context, db engine, dir string) (string, error) {
+	if _, err := db.Test(ctx); err != nil {
+		return "", fmt.Errorf("connection test: %w", err)
+	}
+	return db.Backup(ctx, dir)
 }
