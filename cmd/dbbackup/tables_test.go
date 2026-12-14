@@ -96,6 +96,7 @@ func TestSQLiteTables(t *testing.T) {
 
 	// A link that is already broken in the source does not stop a restore.
 	sqliteRun(t, src, "INSERT INTO orders VALUES (9, 99)")
+	waitForNextName(t, backup)
 	broken := p.succeed("backup")
 	p.succeed("restore", "--file", broken, "--target", dst, "--table", "users", "--table", "orders", "--force")
 	same(t, "orders with a broken link", sqliteTable(t, dst, "orders"), sqliteTable(t, src, "orders"))
