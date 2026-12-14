@@ -19,6 +19,11 @@ type Backup struct {
 	Taken    time.Time
 	Size     int64
 	Checksum bool
+	// Type is Full, Incremental or Differential.
+	Type string
+	// Parent is when the parent of an incremental or differential backup was
+	// taken, and zero otherwise.
+	Parent time.Time
 }
 
 // Object is a stored file, on disk or in a bucket.
@@ -48,7 +53,8 @@ func Select(objects []Object, base string, extensions []string) []Backup {
 		if err != nil {
 			continue
 		}
-		backups = append(backups, Backup{Path: o.Name, Taken: taken, Size: o.Size, Checksum: checksums[o.Name]})
+		kind, parent := kindOf(o.Name)
+		backups = append(backups, Backup{Path: o.Name, Taken: taken, Size: o.Size, Checksum: checksums[o.Name], Type: kind, Parent: parent})
 	}
 	slices.SortFunc(backups, func(a, b Backup) int { return b.Taken.Compare(a.Taken) })
 	return backups
@@ -59,7 +65,11 @@ func Select(objects []Object, base string, extensions []string) []Backup {
 func namePattern(base string, extensions []string) string {
 	quoted := make([]string, len(extensions))
 	for i, e := range extensions {
-		quoted[i] = regexp.QuoteMeta(e)
+		if e == ChainSuffix {
+			quoted[i] = chainPattern
+		} else {
+			quoted[i] = regexp.QuoteMeta(e)
+		}
 	}
 	return "^" + regexp.QuoteMeta(base) + `_(\d{8}T\d{6}Z)(?:` + strings.Join(quoted, "|") + ")"
 }
