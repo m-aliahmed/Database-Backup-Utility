@@ -39,7 +39,17 @@ type Database struct {
 }
 
 type Storage struct {
+	// Path is where backups are written. With S3 set, they are uploaded from here.
 	Path string `yaml:"path"`
+	S3   *S3    `yaml:"s3"`
+}
+
+// S3 has no credentials: they come from the usual AWS places.
+type S3 struct {
+	Bucket   string `yaml:"bucket"`
+	Prefix   string `yaml:"prefix"`
+	Region   string `yaml:"region"`
+	Endpoint string `yaml:"endpoint"`
 }
 
 type Log struct {
@@ -73,6 +83,12 @@ func Load(path string) (Config, error) {
 	for _, p := range []*string{&c.Database.Path, &c.Database.PasswordFile, &c.Storage.Path, &c.Log.File} {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(dir, *p)
+		}
+	}
+	if s3 := c.Storage.S3; s3 != nil {
+		// "a", "/a" and "a/" all mean the directory a.
+		if s3.Prefix = strings.Trim(s3.Prefix, "/"); s3.Prefix != "" {
+			s3.Prefix += "/"
 		}
 	}
 	return c, nil
@@ -115,6 +131,14 @@ func (c Config) validate() error {
 	}
 	if c.Storage.Path == "" {
 		return errors.New("storage.path is required")
+	}
+	if s3 := c.Storage.S3; s3 != nil {
+		if s3.Bucket == "" || strings.Contains(s3.Bucket, "/") {
+			return errors.New("storage.s3.bucket must be a bucket name")
+		}
+		if s3.Endpoint != "" && !strings.HasPrefix(s3.Endpoint, "http://") && !strings.HasPrefix(s3.Endpoint, "https://") {
+			return errors.New("storage.s3.endpoint must start with http:// or https://")
+		}
 	}
 	return nil
 }

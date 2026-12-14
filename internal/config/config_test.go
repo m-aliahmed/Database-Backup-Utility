@@ -42,6 +42,9 @@ func TestLoadErrors(t *testing.T) {
 		"system db":     {"database: {type: mongodb, name: admin}\n", "system database"},
 		"dotted db":     {"database: {type: mongodb, name: a.b}\n", "must not"},
 		"auth db mysql": {"database: {type: mysql, name: a, auth_database: x}\n", "mongodb only"},
+		"s3 no bucket":  {"database: {type: sqlite, path: x}\nstorage: {path: b, s3: {}}\n", "bucket"},
+		"s3 endpoint":   {"database: {type: sqlite, path: x}\nstorage: {path: b, s3: {bucket: a, endpoint: host:9000}}\n", "http"},
+		"s3 secret":     {"database: {type: sqlite, path: x}\nstorage: {path: b, s3: {bucket: a, secret_key: k}}\n", "secret_key"},
 		"host sqlite":   {"database: {type: sqlite, path: x, host: h}\nstorage: {path: b}\n", "sqlite uses only"},
 		"no name":       {"database: {type: postgres}\n", "database.name is required"},
 		"conn string":   {"database: {type: postgres, name: 'host=x'}\n", "must not"},
@@ -86,5 +89,14 @@ func TestLoadPassword(t *testing.T) {
 	}
 	if err != nil || c.Database.Password != " p w " {
 		t.Errorf("password = %q, err %v", c.Database.Password, err)
+	}
+}
+
+func TestLoadS3Prefix(t *testing.T) {
+	for in, want := range map[string]string{"": "", "/": "", "a": "a/", "/a/b/": "a/b/"} {
+		c, err := Load(write(t, "database: {type: sqlite, path: x}\nstorage: {path: b, s3: {bucket: k, prefix: '"+in+"'}}\n"))
+		if err != nil || c.Storage.S3.Prefix != want {
+			t.Errorf("prefix %q became %q, err %v", in, c.Storage.S3.Prefix, err)
+		}
 	}
 }
