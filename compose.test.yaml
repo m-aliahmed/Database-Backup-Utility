@@ -25,3 +25,15 @@ services:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-padmin"]
       interval: 2s
       retries: 60
+  mongodb:
+    image: mongo:8.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: admin
+    ports: ["127.0.0.1:57017:27017"]
+    tmpfs: ["/data/db"]
+    healthcheck:
+      # The server started during setup listens on localhost only.
+      test: ["CMD-SHELL", "mongosh --quiet --host $$(hostname) -u root -p admin --authenticationDatabase admin --eval 'db.adminCommand({ping:1})'"]
+      interval: 2s
+      retries: 60
