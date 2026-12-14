@@ -38,6 +38,16 @@ func TestLoadErrors(t *testing.T) {
 		"no path":       {"database: {type: sqlite}\n", "database.path"},
 		"no storage":    {"database: {type: sqlite, path: x}\n", "storage.path"},
 		"bad yaml":      {"database: [\n", "yaml"},
+		"host sqlite":   {"database: {type: sqlite, path: x, host: h}\nstorage: {path: b}\n", "sqlite uses only"},
+		"no name":       {"database: {type: postgres}\n", "database.name is required"},
+		"conn string":   {"database: {type: postgres, name: 'host=x'}\n", "must not"},
+		"option name":   {"database: {type: mysql, name: '-x'}\n", "must not"},
+		"path mysql":    {"database: {type: mysql, name: a, path: x}\n", "for sqlite"},
+		"bad port":      {"database: {type: mysql, name: a, port: 70000}\n", "out of range"},
+		"two passwords": {"database: {type: mysql, name: a, password_env: A, password_file: b}\n", "not both"},
+		"inline secret": {"database: {type: mysql, name: a, password: hunter2}\n", "password"},
+		"unset env":     {"database: {type: mysql, name: a, password_env: DBBACKUP_UNSET}\nstorage: {path: b}\n", "not set"},
+		"no file":       {"database: {type: mysql, name: a, password_file: nope}\nstorage: {path: b}\n", "password file"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -46,5 +56,22 @@ func TestLoadErrors(t *testing.T) {
 				t.Errorf("error = %v, want one containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadPassword(t *testing.T) {
+	t.Setenv("DBBACKUP_TEST_PASSWORD", "from env")
+	c, err := Load(write(t, "database: {type: postgres, name: a, password_env: DBBACKUP_TEST_PASSWORD}\nstorage: {path: b}\n"))
+	if err != nil || c.Database.Password != "from env" {
+		t.Errorf("password = %q, err %v", c.Database.Password, err)
+	}
+
+	path := write(t, "database: {type: mysql, name: a, password_file: secret}\nstorage: {path: b}\n")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "secret"), []byte(" p w \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(path)
+	if err != nil || c.Database.Password != " p w " {
+		t.Errorf("password = %q, err %v", c.Database.Password, err)
 	}
 }
