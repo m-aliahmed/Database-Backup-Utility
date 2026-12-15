@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. PostgreSQL and MySQL servers can also be backed up incrementally. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. PostgreSQL and MySQL servers can also be backed up incrementally, and backups can be encrypted with age. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
 
 ## Build
 
@@ -9,6 +9,10 @@ Requires Go 1.27.
     go build -o dbbackup ./cmd/dbbackup
 
 PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`, and for incremental backups `pg_basebackup` and `pg_combinebackup` (also found in `/usr/lib/postgresql/<version>/bin`). MySQL needs `mysql` and `mysqldump`, and for incremental backups `mysqlbinlog` (package `mysql-server-core` on Debian and Ubuntu). MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
+
+### Releases
+
+Pushing a tag that starts with `v` runs `.github/workflows/release.yml`, which tests the code and publishes `dbbackup_<version>_<os>_<arch>.tar.gz` for Linux and macOS on amd64 and arm64, with a `SHA256SUMS` file. The same archives can be built with `scripts/build-release.sh <version> <outdir>`. Each holds the binary, the examples, this README and the license. The workflow has not run yet. Windows binaries are not published.
 
 Tested with PostgreSQL 18, MySQL 8.4 and MongoDB 8.0 servers, and Database Tools 100.20.1. MariaDB is not supported.
 
@@ -160,6 +164,29 @@ A full backup is made instead, with a warning in the log and in Slack, when:
 - The uncompressed dump is unpacked into the temporary directory (`TMPDIR`), and a backup needs the same space in `storage.path`.
 
 `verify` checks the checksums of the whole chain and reads every archive. It does not replay them.
+
+## Encryption
+
+With `encryption` in the config, every backup is encrypted with [age](https://age-encryption.org) after it is made, and before it is uploaded or counted as done. There are two ways, and one of them is required:
+
+    # A public key: this machine can write backups but not read them.
+    encryption:
+      recipient: age1pq1...           # from age-keygen
+      identity_file: ./key.txt        # the private key; only where backups are read
+
+    # Or a passphrase, which both encrypts and decrypts.
+    encryption:
+      passphrase_env: BACKUP_PASSPHRASE   # or passphrase_file
+
+Make a key with `age-keygen -o key.txt`; it prints the public key. `age-keygen` 1.4 makes post-quantum keys by default, and classic `age1...` keys also work. `identity_file` (or `identity_env`, which holds the `AGE-SECRET-KEY-...` line) is needed for `restore`, and for `verify` to check the contents. Leave it out of the config on the backup machine, and keep the key somewhere else. The passphrase is read like a database password.
+
+- The file names do not change. Encrypted backups are recognised by the `age-encryption.org/v1` line at the start, so `list`, retention, chains and S3 work as before, and backups made before encryption was turned on can still be restored.
+- The checksum file covers the encrypted file and is checked before anything is decrypted. `verify` without a key checks the checksum only and says so.
+- A backup can be decrypted by hand: `age -d -i key.txt <file> | zstd -d` for SQLite and MySQL dumps (tested with age 1.4.0 and a SQLite backup); PostgreSQL and MongoDB backups need no `zstd -d`.
+- **The plain backup exists on disk until it is encrypted**, in `storage.path` with mode `0600`, because the dump tools write files. Restore and `verify` write a decrypted copy to the temporary directory (`TMPDIR`) and remove it afterwards. Encryption protects what is stored and uploaded, not the machine that runs `dbbackup`. If encrypting fails, the plain backup is deleted and the backup fails.
+- Incremental backups read their parent backup to find where to continue. With a `recipient` they therefore need `identity_file` or `identity_env` on the backup machine, and the config is refused without one. With a passphrase nothing else is needed. In tests, encrypted PostgreSQL and MySQL chains were restored and compared.
+- Without the private key or passphrase a backup cannot be recovered. Nothing here stores a copy.
+- The config file, the S3 object names, sizes and times are not encrypted.
 
 ## Scheduling
 
@@ -393,7 +420,7 @@ A backup whose upload failed is only on disk: `list` does not show it and no com
 
 ## Limitations
 
-- Checksums are not signatures; deliberate changes to a backup are not detected.
+- Checksums are not signatures; deliberate changes to a backup are not detected. Encryption does not change that: someone who can replace both a backup and its `.sha256` file can replace it with their own.
 - Incremental backups are for PostgreSQL and MySQL only. A restored PostgreSQL data directory has been started on a test server, not put in place of an installed one, and backups from a standby or across a timeline change have not been tried.
 - Users, roles and server-wide settings are not part of a backup.
 - MySQL incremental backups: only MySQL 8.4 was tried, and only a single server. Replicas, GTID mode, encrypted binary logs and MySQL 8.0 are untested or unsupported.
@@ -411,7 +438,7 @@ A backup whose upload failed is only on disk: `list` does not show it and no com
 
     go test ./...
 
-This skips the PostgreSQL, MySQL, MongoDB and S3 tests. To run them:
+This skips the PostgreSQL, MySQL, MongoDB and S3 tests. The CI workflow (`.github/workflows/ci.yml`) runs only this, plus `gofmt`, `go vet` and a build for every release platform, so run the server tests by hand before a release. To run them:
 
     docker compose -f compose.test.yaml up -d --wait
     DBBACKUP_TEST_SERVERS=1 go test -count=1 ./...
