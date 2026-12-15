@@ -162,19 +162,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case kind != backupfile.Full && kind != backupfile.Incremental && kind != backupfile.Differential:
 		return cannotStart(exitUsage, fmt.Errorf("--type %q must be full, incremental or differential", kind))
 	case kind != backupfile.Full && !cfg.Database.Incremental:
-		return cannotStart(exitUsage, fmt.Errorf("--type %s needs database.incremental: true, which is for PostgreSQL only so far", kind))
+		return cannotStart(exitUsage, fmt.Errorf("--type %s needs database.incremental: true, which is for PostgreSQL and MySQL only", kind))
 	}
 
-	// Restoring a physical backup builds a directory and needs no server.
-	physical := backupfile.InChain(file)
-	if physical && command == "restore" {
+	// A chain archive is not an ordinary backup file. Restoring from PostgreSQL's
+	// builds a directory and needs no server.
+	chained := backupfile.InChain(file)
+	physical := chained && cfg.Database.Type == "postgres"
+	if chained && command == "restore" {
 		switch {
-		case cfg.Database.Type != "postgres":
-			err = errors.New("this is a PostgreSQL backup")
-		case target == "":
+		case cfg.Database.Type != "postgres" && cfg.Database.Type != "mysql":
+			err = errors.New("only PostgreSQL and MySQL have this kind of backup")
+		case physical && target == "":
 			err = errors.New("--target is required: a new directory for the server's data")
-		case opts.force || opts.noOwner || len(opts.tables) > 0:
+		case physical && (opts.force || opts.noOwner || len(opts.tables) > 0):
 			err = errors.New("--force, --no-owner and --table do not apply to this kind of backup")
+		case len(opts.tables) > 0:
+			err = errors.New("--table does not work with incremental and differential backups; restore a plain full backup")
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, "dbbackup restore:", err)
@@ -273,13 +277,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			started = append(started, "tables", strings.Join(opts.tables, ","))
 		}
 		log.Info("started", started...)
-		if physical {
+		if chained {
 			var files []string
 			var cleanup func()
 			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
 				defer cleanup()
-				if err = db.(postgresEngine).RestoreChain(ctx, files, target); err == nil {
-					result = []any{"backups", len(files), "next", "stop PostgreSQL and start it on this directory, then take a full backup"}
+				if physical {
+					if err = db.(postgresEngine).RestoreChain(ctx, files, target); err == nil {
+						result = []any{"backups", len(files), "next", "stop PostgreSQL and start it on this directory, then take a full backup"}
+					}
+				} else if err = db.(mysqlEngine).RestoreChain(ctx, files, target, opts.force); err == nil {
+					result = []any{"backups", len(files)}
 				}
 			}
 			break
@@ -294,7 +302,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "verify":
 		log.Info("started", "file", file)
-		if physical && cfg.Database.Type == "postgres" {
+		if chained {
 			var files []string
 			var cleanup func()
 			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
@@ -368,9 +376,12 @@ func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine,
 		}
 	}
 	var path string
-	if cfg.Database.Incremental {
-		path, note, err = chainBackup(ctx, log, cfg, db.(postgresEngine).DB, store, kind)
-	} else {
+	switch {
+	case cfg.Database.Incremental && cfg.Database.Type == "mysql":
+		path, note, err = chainBackup(ctx, log, cfg, mysqlChainer(db.(mysqlEngine).DB), store, kind)
+	case cfg.Database.Incremental:
+		path, note, err = chainBackup(ctx, log, cfg, postgresChainer(db.(postgresEngine).DB), store, kind)
+	default:
 		path, err = db.Backup(ctx, cfg.Storage.Path)
 	}
 	if err != nil {

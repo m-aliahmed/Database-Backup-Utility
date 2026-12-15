@@ -35,7 +35,7 @@ func backupNames(db config.Database) (string, []string) {
 	case "postgres":
 		return db.Name, []string{".dump", backupfile.ChainSuffix}
 	case "mysql":
-		return db.Name, []string{".sql" + backupfile.CompressedSuffix, ".sql"}
+		return db.Name, []string{".sql" + backupfile.CompressedSuffix, ".sql", backupfile.ChainSuffix}
 	case "mongodb":
 		return db.Name, []string{".archive.gz"}
 	default:
@@ -53,7 +53,7 @@ func newEngine(db config.Database, log *slog.Logger) (engine, string) {
 		}}, db.Name
 	case "mysql":
 		return mysqlEngine{mysql.DB{
-			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, Log: log,
+			Host: db.Host, Port: db.Port, User: db.User, Name: db.Name, Password: db.Password, Incremental: db.Incremental, Log: log,
 		}}, db.Name
 	case "mongodb":
 		return mongoEngine{mongodb.DB{
