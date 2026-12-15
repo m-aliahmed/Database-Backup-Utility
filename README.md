@@ -12,7 +12,7 @@ PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`, and for increment
 
 ### Releases
 
-Pushing a tag that starts with `v` runs `.github/workflows/release.yml`, which tests the code and publishes `dbbackup_<version>_<os>_<arch>.tar.gz` for Linux and macOS on amd64 and arm64, with a `SHA256SUMS` file. The same archives can be built with `scripts/build-release.sh <version> <outdir>`. Each holds the binary, the examples, this README and the license. The workflow has not run yet. Windows binaries are not published.
+Pushing a tag that starts with `v` runs `.github/workflows/release.yml`, which tests the code and publishes `dbbackup_<version>_<os>_<arch>.tar.gz` for Linux and macOS on amd64 and arm64, with a `SHA256SUMS` file. The same archives can be built with `scripts/build-release.sh <version> <outdir>`. Each holds the binary, the examples, this README and the license. Windows binaries are not published. The macOS binaries have not been run.
 
 Tested with PostgreSQL 18, MySQL 8.4 and MongoDB 8.0 servers, and Database Tools 100.20.1. MariaDB is not supported.
 
