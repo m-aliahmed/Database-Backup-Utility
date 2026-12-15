@@ -24,7 +24,9 @@ type DB struct {
 	User     string
 	Name     string
 	Password string
-	Log      *slog.Logger
+	// Incremental turns on the checks for incremental backups.
+	Incremental bool
+	Log         *slog.Logger
 }
 
 const countObjects = `SELECT
@@ -40,6 +42,11 @@ func (db DB) Test(ctx context.Context) (string, error) {
 	version, err := db.query(ctx, db.Name, "SELECT VERSION()")
 	if err != nil {
 		return "", err
+	}
+	if db.Incremental {
+		if err := db.checkChains(ctx); err != nil {
+			return "", err
+		}
 	}
 	return "MySQL " + version, nil
 }
@@ -75,19 +82,25 @@ func (db DB) dump(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.Join(err, f.Close())
 	}
-	err = db.with(func(args []string) error {
-		args = append(args,
-			"--single-transaction", "--routines", "--events", "--triggers",
-			"--hex-blob", "--no-tablespaces", "--set-gtid-purged=OFF",
-			"--default-character-set=utf8mb4", db.Name)
-		_, err := tool.Command{Name: "mysqldump", Args: args, Stdout: z}.Output(ctx, db.Log)
-		return err
-	})
+	err = db.dumpTo(ctx, z)
 	// Closing writes the end of the stream, so its error matters too.
 	if closeErr := z.Close(); err == nil {
 		err = closeErr
 	}
 	return errors.Join(err, f.Close())
+}
+
+// dumpTo runs mysqldump, with the extra arguments, and writes its output to w.
+func (db DB) dumpTo(ctx context.Context, w io.Writer, extra ...string) error {
+	return db.with(func(args []string) error {
+		args = append(args, extra...)
+		args = append(args,
+			"--single-transaction", "--routines", "--events", "--triggers",
+			"--hex-blob", "--no-tablespaces", "--set-gtid-purged=OFF",
+			"--default-character-set=utf8mb4", db.Name)
+		_, err := tool.Command{Name: "mysqldump", Args: args, Stdout: w}.Output(ctx, db.Log)
+		return err
+	})
 }
 
 // Verify reads the whole dump, which fails if it is truncated or damaged.
@@ -106,6 +119,12 @@ func (db DB) Restore(ctx context.Context, file, target string, tables []string, 
 	if len(tables) > 0 {
 		return db.restoreTables(ctx, file, target, tables, force)
 	}
+	return db.restoreDump(ctx, func() (io.ReadCloser, error) { return backupfile.Open(file) }, target, force)
+}
+
+// restoreDump loads the dump that open returns, which has been checked
+// already, into an empty target, or any target with force.
+func (db DB) restoreDump(ctx context.Context, open func() (io.ReadCloser, error), target string, force bool) error {
 	count, err := db.query(ctx, target, countObjects)
 	if err != nil {
 		return err
@@ -114,7 +133,7 @@ func (db DB) Restore(ctx context.Context, file, target string, tables []string, 
 		return fmt.Errorf("database %s is not empty; use --force to replace the objects that are in the backup", target)
 	}
 
-	f, err := backupfile.Open(file)
+	f, err := open()
 	if err != nil {
 		return err
 	}
@@ -123,7 +142,7 @@ func (db DB) Restore(ctx context.Context, file, target string, tables []string, 
 		return err
 	}
 
-	f, err = backupfile.Open(file)
+	f, err = open()
 	if err != nil {
 		return err
 	}
@@ -144,20 +163,21 @@ func (db DB) load(ctx context.Context, dump io.Reader, target string) error {
 
 // checkComplete reads the whole dump and looks for the closing line.
 func checkComplete(ctx context.Context, file string) error {
-	incomplete := func(err error) error {
-		return fmt.Errorf("%s is not a complete mysqldump file: %w", file, err)
-	}
 	f, err := backupfile.Open(file)
 	if err != nil {
-		return incomplete(err)
+		return fmt.Errorf("%s is not a complete mysqldump file: %w", file, err)
 	}
 	defer f.Close()
+	return checkEnd(ctx, file, f)
+}
+
+func checkEnd(ctx context.Context, name string, r io.Reader) error {
 	var end tail
-	if _, err := io.Copy(&end, backupfile.WithContext(ctx, f)); err != nil {
-		return incomplete(err)
+	if _, err := io.Copy(&end, backupfile.WithContext(ctx, r)); err != nil {
+		return fmt.Errorf("%s is not a complete mysqldump file: %w", name, err)
 	}
 	if !bytes.Contains(end, []byte(trailer)) {
-		return incomplete(errors.New("the closing line is missing"))
+		return fmt.Errorf("%s is not a complete mysqldump file: the closing line is missing", name)
 	}
 	return nil
 }

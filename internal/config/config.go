@@ -62,8 +62,8 @@ type Database struct {
 	// AuthDatabase is where a MongoDB user is defined.
 	AuthDatabase string `yaml:"auth_database"`
 
-	// Incremental makes PostgreSQL backups physical, so that they can also be
-	// incremental or differential.
+	// Incremental makes PostgreSQL and MySQL backups chainable, so that they
+	// can also be incremental or differential.
 	Incremental bool `yaml:"incremental"`
 
 	// Password is filled by LoadPassword.
@@ -165,8 +165,8 @@ func (c Config) validate() error {
 	default:
 		return fmt.Errorf("database.type %q is not supported (supported: sqlite, postgres, mysql, mongodb)", db.Type)
 	}
-	if db.Incremental && db.Type != "postgres" {
-		return fmt.Errorf("database.incremental is for postgres only so far, not %s", db.Type)
+	if db.Incremental && db.Type != "postgres" && db.Type != "mysql" {
+		return fmt.Errorf("database.incremental is for postgres and mysql only, not %s", db.Type)
 	}
 	if c.Storage.Path == "" {
 		return errors.New("storage.path is required")
