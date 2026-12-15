@@ -213,3 +213,57 @@ func TestMySQLChainsS3(t *testing.T) {
 	same(t, "restored from S3", mysqlRun(t, "", mysqlState), want)
 	p.succeed("verify", "--file", incr)
 }
+
+// Incremental backups read their parent, so it has to be possible to read an
+// encrypted one.
+func TestEncryptedChains(t *testing.T) {
+	t.Setenv("DBBACKUP_TEST_PASSPHRASE", "a passphrase for the chains")
+	const encryption = "encryption: {passphrase_env: DBBACKUP_TEST_PASSPHRASE}\n"
+
+	t.Run("mysql", func(t *testing.T) {
+		mysqlChainSetup(t)
+		mysqlRun(t, "", "GRANT BINLOG_ADMIN, SESSION_VARIABLES_ADMIN ON *.* TO chain_user")
+		p := mysqlChainProject(t)
+		appendConfig(t, p, encryption)
+
+		p.succeed("backup")
+		mysqlRun(t, "chain", "INSERT INTO t VALUES (3, 'c'); UPDATE t SET v = 'z' WHERE i = 1")
+		first := p.succeed("backup", "--type", "incremental")
+		mysqlRun(t, "chain", "DELETE FROM t WHERE i = 2; INSERT INTO u VALUES (4)")
+		want := mysqlRun(t, "", mysqlState)
+		second := p.succeed("backup", "--type", "incremental")
+		if !strings.Contains(first, ".incr-") || !strings.Contains(second, ".incr-") {
+			t.Fatalf("expected incremental backups: %s %s", first, second)
+		}
+		for _, f := range p.backups() {
+			if strings.HasSuffix(f, ".tar.zst") {
+				if data, _ := os.ReadFile(f); !strings.HasPrefix(string(data), "age-encryption.org/v1\n") {
+					t.Errorf("%s is not encrypted", f)
+				}
+			}
+		}
+		p.succeed("verify", "--file", second)
+		mysqlRun(t, "", "DROP DATABASE chain; CREATE DATABASE chain")
+		p.succeed("restore", "--file", second)
+		same(t, "restored from encrypted chain", mysqlRun(t, "", mysqlState), want)
+	})
+
+	t.Run("postgres", func(t *testing.T) {
+		pgChainSetup(t)
+		p := chainProject(t)
+		appendConfig(t, p, encryption)
+
+		p.succeed("backup")
+		psql(t, "chain", "UPDATE t SET v = 'one' WHERE i <= 100")
+		incr := p.succeed("backup", "--type", "incremental")
+		if !strings.Contains(incr, ".incr-") {
+			t.Fatalf("expected an incremental backup, got %s", incr)
+		}
+		want := psql(t, "chain", pgRows)
+		target := filepath.Join(t.TempDir(), "data")
+		p.succeed("restore", "--file", incr, "--target", target)
+		rows, stop := startRestored(t, target)
+		defer stop()
+		same(t, "restored from encrypted chain", rows, want)
+	})
+}
