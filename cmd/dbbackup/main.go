@@ -19,6 +19,7 @@ import (
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/crypt"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/notify"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/s3store"
 )
@@ -210,6 +211,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return cannotStart(exitUsage, err)
 		}
 	}
+	var keys *crypt.Keys
+	if command != "prune" {
+		if keys, err = crypt.Load(cfg.Encryption); err != nil {
+			return cannotStart(exitUsage, err)
+		}
+	}
 	if command == "prune" && cfg.Retention == (config.Retention{}) {
 		fmt.Fprintln(stderr, "dbbackup prune: the config has no retention rules")
 		return exitUsage
@@ -258,6 +265,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		server, err = db.Test(ctx)
 		if err == nil {
 			result = []any{"server", server}
+			if keys != nil {
+				result = append(result, "encryption", keys.Description)
+			}
 			if store != nil {
 				result = append(result, "storage", store.URL())
 				err = store.Check(ctx)
@@ -265,7 +275,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "backup":
 		log.Info("started", "database", source, "type", kind)
-		result, note, err = backup(ctx, log, cfg, db, store, kind, stdout)
+		result, note, err = backup(ctx, log, cfg, db, keys, store, kind, stdout)
 	case "prune":
 		log.Info("started", "database", source, "dry_run", dryRun)
 		var deleted int
@@ -282,12 +292,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			var cleanup func()
 			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
 				defer cleanup()
-				if physical {
-					if err = db.(postgresEngine).RestoreChain(ctx, files, target); err == nil {
-						result = []any{"backups", len(files), "next", "stop PostgreSQL and start it on this directory, then take a full backup"}
+				var done func()
+				if files, done, err = decrypted(ctx, log, keys, files, false); err == nil {
+					defer done()
+					if physical {
+						if err = db.(postgresEngine).RestoreChain(ctx, files, target); err == nil {
+							result = []any{"backups", len(files), "next", "stop PostgreSQL and start it on this directory, then take a full backup"}
+						}
+					} else if err = db.(mysqlEngine).RestoreChain(ctx, files, target, opts.force); err == nil {
+						result = []any{"backups", len(files)}
 					}
-				} else if err = db.(mysqlEngine).RestoreChain(ctx, files, target, opts.force); err == nil {
-					result = []any{"backups", len(files)}
 				}
 			}
 			break
@@ -297,7 +311,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
 			defer cleanup()
 			if _, err = checkSum(ctx, log, local); err == nil {
-				err = db.Restore(ctx, local, target, opts)
+				var plain []string
+				var done func()
+				if plain, done, err = decrypted(ctx, log, keys, []string{local}, false); err == nil {
+					defer done()
+					err = db.Restore(ctx, plain[0], target, opts)
+				}
 			}
 		}
 	case "verify":
@@ -307,12 +326,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			var cleanup func()
 			if files, cleanup, err = fetchChain(ctx, log, cfg, store, file); err == nil {
 				defer cleanup()
-				for _, f := range files {
-					if err = backupfile.ReadArchive(ctx, f, ""); err != nil {
-						break
+				result = []any{"backups", len(files), "content", "checked"}
+				var plain []string
+				var done func()
+				if plain, done, err = decrypted(ctx, log, keys, files, true); err == nil {
+					defer done()
+					if plain == nil {
+						result[3] = "not checked, the backup is encrypted"
+					}
+					for _, f := range plain {
+						if err = backupfile.ReadArchive(ctx, f, ""); err != nil {
+							break
+						}
 					}
 				}
-				result = []any{"backups", len(files)}
 			}
 			break
 		}
@@ -321,8 +348,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if local, cleanup, err = fetch(ctx, store, file, cfg.Storage.Path); err == nil {
 			defer cleanup()
 			if checksum, err = checkSum(ctx, log, local); err == nil {
-				err = db.Verify(ctx, local)
-				result = []any{"checksum", checksum}
+				result = []any{"checksum", checksum, "content", "checked"}
+				var plain []string
+				var done func()
+				if plain, done, err = decrypted(ctx, log, keys, []string{local}, true); err == nil {
+					defer done()
+					if plain == nil {
+						result[3] = "not checked, the backup is encrypted"
+					} else {
+						err = db.Verify(ctx, plain[0])
+					}
+				}
 			}
 		}
 	}
@@ -366,7 +402,7 @@ func testNotification(ctx context.Context, cfg config.Config, stderr io.Writer) 
 
 // backup tests the database connection and the bucket first, so that a wrong
 // password or key is reported before the dump. It returns what to log.
-func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine, store *s3store.Store, kind string, stdout io.Writer) (result []any, note string, err error) {
+func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine, keys *crypt.Keys, store *s3store.Store, kind string, stdout io.Writer) (result []any, note string, err error) {
 	if _, err := db.Test(ctx); err != nil {
 		return nil, "", fmt.Errorf("connection test: %w", err)
 	}
@@ -378,13 +414,16 @@ func backup(ctx context.Context, log *slog.Logger, cfg config.Config, db engine,
 	var path string
 	switch {
 	case cfg.Database.Incremental && cfg.Database.Type == "mysql":
-		path, note, err = chainBackup(ctx, log, cfg, mysqlChainer(db.(mysqlEngine).DB), store, kind)
+		path, note, err = chainBackup(ctx, log, cfg, mysqlChainer(db.(mysqlEngine).DB, keys), store, kind)
 	case cfg.Database.Incremental:
-		path, note, err = chainBackup(ctx, log, cfg, postgresChainer(db.(postgresEngine).DB), store, kind)
+		path, note, err = chainBackup(ctx, log, cfg, postgresChainer(db.(postgresEngine).DB, keys), store, kind)
 	default:
 		path, err = db.Backup(ctx, cfg.Storage.Path)
 	}
 	if err != nil {
+		return nil, note, err
+	}
+	if err := encrypt(ctx, log, keys, path); err != nil {
 		return nil, note, err
 	}
 	result = []any{"file", path}

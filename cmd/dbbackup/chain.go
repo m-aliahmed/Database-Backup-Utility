@@ -15,6 +15,7 @@ import (
 
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/backupfile"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/config"
+	"github.com/m-aliahmed/Database-Backup-Utility/internal/crypt"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/mysql"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/postgres"
 	"github.com/m-aliahmed/Database-Backup-Utility/internal/s3store"
@@ -31,12 +32,12 @@ type chainer[P any] struct {
 	broken error
 }
 
-func postgresChainer(db postgres.DB) chainer[postgres.Parent] {
-	return chainer[postgres.Parent]{postgres.ReadParent, db.BaseBackup, postgres.ErrChainBroken}
+func postgresChainer(db postgres.DB, keys *crypt.Keys) chainer[postgres.Parent] {
+	return chainer[postgres.Parent]{readerFor(keys, postgres.ReadParent), db.BaseBackup, postgres.ErrChainBroken}
 }
 
-func mysqlChainer(db mysql.DB) chainer[mysql.Meta] {
-	return chainer[mysql.Meta]{mysql.ReadParent, db.BackupChain, mysql.ErrChainBroken}
+func mysqlChainer(db mysql.DB, keys *crypt.Keys) chainer[mysql.Meta] {
+	return chainer[mysql.Meta]{readerFor(keys, mysql.ReadParent), db.BackupChain, mysql.ErrChainBroken}
 }
 
 // chainBackup makes a backup of the kind for a database with incremental backups
