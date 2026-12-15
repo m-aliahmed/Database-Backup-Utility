@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -115,4 +116,63 @@ func syncPath(path string, mode int) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
+}
+
+// Replace rewrites the backup at path with what transform makes of its contents,
+// and its checksum file with it. Both are swapped in with renames, so a failure
+// leaves the backup as it was, and a crash between the two renames leaves a
+// checksum that does not match, which is reported when the backup is used.
+func Replace(ctx context.Context, path string, transform func(dst io.Writer, src io.Reader) error) error {
+	dir := filepath.Dir(path)
+	partial, cleanup, err := Temp(dir, filepath.Base(path))
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(partial, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	err = transform(out, WithContext(ctx, in))
+	if err == nil {
+		err = out.Sync()
+	}
+	if err = errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+
+	sum, err := hashFile(ctx, partial)
+	if err != nil {
+		return err
+	}
+	sumPartial, sumCleanup, err := Temp(dir, filepath.Base(path)+ChecksumSuffix)
+	if err != nil {
+		return err
+	}
+	defer sumCleanup()
+	if err := os.WriteFile(sumPartial, fmt.Appendf(nil, "%s  %s\n", sum, filepath.Base(path)), 0o600); err != nil {
+		return err
+	}
+	if err := syncPath(sumPartial, os.O_RDWR); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(partial, path); err != nil {
+		return err
+	}
+	if err := os.Rename(sumPartial, path+ChecksumSuffix); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return syncPath(dir, os.O_RDONLY)
 }

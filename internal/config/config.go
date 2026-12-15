@@ -20,6 +20,23 @@ type Config struct {
 	// Nothing is deleted unless Retention says so.
 	Retention     Retention     `yaml:"retention"`
 	Notifications Notifications `yaml:"notifications"`
+	// Backups are written as they are unless Encryption is set.
+	Encryption *Encryption `yaml:"encryption"`
+}
+
+// Encryption turns on age encryption of every backup. Use either a recipient
+// (a public key, so that this machine can write backups it cannot read) or a
+// passphrase. Keys are read like passwords.
+type Encryption struct {
+	// Recipient is a public key from age-keygen, starting with age1.
+	Recipient string `yaml:"recipient"`
+	// The private key, to read backups. It is not needed to write them, except
+	// for incremental backups, which read their parent.
+	IdentityEnv  string `yaml:"identity_env"`
+	IdentityFile string `yaml:"identity_file"`
+
+	PassphraseEnv  string `yaml:"passphrase_env"`
+	PassphraseFile string `yaml:"passphrase_file"`
 }
 
 // Retention has separate rules for storage.path and for the bucket.
@@ -113,6 +130,12 @@ func Load(path string) (Config, error) {
 		return c, err
 	}
 	paths := []*string{&c.Database.Path, &c.Database.PasswordFile, &c.Storage.Path, &c.Log.File}
+	if e := c.Encryption; e != nil {
+		paths = append(paths, &e.IdentityFile, &e.PassphraseFile)
+	}
+	if e := c.Encryption; e != nil {
+		paths = append(paths, &e.IdentityFile, &e.PassphraseFile)
+	}
 	if slack := c.Notifications.Slack; slack != nil {
 		paths = append(paths, &slack.WebhookFile)
 	}
@@ -187,6 +210,14 @@ func (c Config) validate() error {
 			return fmt.Errorf("%s needs keep_last or keep_days of 1 or more", name)
 		}
 	}
+	if e := c.Encryption; e != nil {
+		if err := e.validate(); err != nil {
+			return fmt.Errorf("encryption: %w", err)
+		}
+		if e.Recipient != "" && !e.hasIdentity() && db.Incremental {
+			return errors.New("encryption: incremental backups read their parent backup, so with a recipient they need identity_file or identity_env (or use a passphrase)")
+		}
+	}
 	if slack := c.Notifications.Slack; slack != nil {
 		if (slack.WebhookEnv == "") == (slack.WebhookFile == "") {
 			return errors.New("notifications.slack needs webhook_env or webhook_file, one of them")
@@ -216,6 +247,48 @@ func CheckName(kind, name string) error {
 		return fmt.Errorf("%q must not start with \"-\" or contain \"=\" or a slash", name)
 	}
 	return nil
+}
+
+func (e Encryption) hasIdentity() bool { return e.IdentityEnv != "" || e.IdentityFile != "" }
+
+func (e Encryption) validate() error {
+	passphrase := e.PassphraseEnv != "" || e.PassphraseFile != ""
+	switch {
+	case e.PassphraseEnv != "" && e.PassphraseFile != "":
+		return errors.New("set passphrase_env or passphrase_file, not both")
+	case e.IdentityEnv != "" && e.IdentityFile != "":
+		return errors.New("set identity_env or identity_file, not both")
+	case (e.Recipient != "") == passphrase:
+		return errors.New("set recipient, or passphrase_env or passphrase_file, one of them")
+	case passphrase && e.hasIdentity():
+		return errors.New("identity_env and identity_file go with recipient, not with a passphrase")
+	}
+	return nil
+}
+
+// Passphrase reads the passphrase.
+func (e Encryption) Passphrase() (string, error) {
+	return readSecret("passphrase", e.PassphraseEnv, e.PassphraseFile)
+}
+
+// Identity reads the private key. A key file made by age-keygen has comment
+// lines, so it is returned whole.
+func (e Encryption) Identity() (string, error) {
+	switch {
+	case e.IdentityEnv != "":
+		value := os.Getenv(e.IdentityEnv)
+		if value == "" {
+			return "", fmt.Errorf("environment variable %s is not set", e.IdentityEnv)
+		}
+		return value, nil
+	case e.IdentityFile != "":
+		data, err := os.ReadFile(e.IdentityFile)
+		if err != nil {
+			return "", fmt.Errorf("identity file: %w", err)
+		}
+		return string(data), nil
+	}
+	return "", nil
 }
 
 // LoadPassword reads the password. It is separate from Load because commands
