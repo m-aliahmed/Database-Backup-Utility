@@ -1,6 +1,6 @@
 # Database Backup Utility
 
-`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. PostgreSQL servers can also be backed up incrementally. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
+`dbbackup` is a command-line tool that backs up and restores SQLite, PostgreSQL, MySQL and MongoDB databases, with backups kept on disk or in S3. PostgreSQL and MySQL servers can also be backed up incrementally. It can delete old backups and report to Slack, and is scheduled with systemd or cron.
 
 ## Build
 
@@ -8,7 +8,7 @@ Requires Go 1.27.
 
     go build -o dbbackup ./cmd/dbbackup
 
-PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`, and for incremental backups `pg_basebackup` and `pg_combinebackup` (also found in `/usr/lib/postgresql/<version>/bin`). MySQL needs `mysql` and `mysqldump`. MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
+PostgreSQL needs `psql`, `pg_dump` and `pg_restore` in `PATH`, and for incremental backups `pg_basebackup` and `pg_combinebackup` (also found in `/usr/lib/postgresql/<version>/bin`). MySQL needs `mysql` and `mysqldump`, and for incremental backups `mysqlbinlog` (package `mysql-server-core` on Debian and Ubuntu). MongoDB needs `mongodump` and `mongorestore` from the MongoDB Database Tools. SQLite needs no other program.
 
 Tested with PostgreSQL 18, MySQL 8.4 and MongoDB 8.0 servers, and Database Tools 100.20.1. MariaDB is not supported.
 
@@ -90,7 +90,7 @@ SQLite needs temporary space for an uncompressed copy: in the backup directory d
 
 ## Incremental and differential backups (PostgreSQL)
 
-For MySQL, SQLite and MongoDB only full backups exist so far.
+For MySQL see the next section. SQLite and MongoDB only have full backups.
 
 With `incremental: true` under `database`, backups are made with `pg_basebackup`. They differ from the ordinary ones:
 
@@ -131,6 +131,35 @@ The last rule protects against PostgreSQL accepting an incremental backup on a s
 A backup needs free space in `storage.path` for an uncompressed copy of what it holds, which for a full backup is the whole server. A restore needs about twice the server's size beside `--target`.
 
 An incremental backup holds the changed pages and some transaction log. On a test server with a 307 MB database, a full backup was 127 MB and took 5 s; after changing 999 rows, the incremental was 1.2 MB and took under 1 s. In another test, without running `VACUUM (FREEZE)` after loading the data, the first incremental was almost as large as the full backup.
+
+## Incremental and differential backups (MySQL)
+
+With `incremental: true` under `database`, backups are `.tar.zst` archives that form chains, with the same `--type`, file names, `list`, retention and S3 behaviour as for PostgreSQL. What they hold is different:
+
+- A full backup is a `mysqldump` of `database.name` and the place in the server's binary log where the dump was taken. `mysqldump --source-data=2 --single-transaction` reads the place in the same snapshot as the data, so no change falls between the two.
+- An incremental backup is the changes to `database.name` from the end of its parent to now, and a differential one from the end of the last full backup, read from the binary log by `mysqlbinlog` as SQL. Changes to other databases are not stored.
+
+The server must be MySQL 8.4 or later with binary logging on, `binlog_format = ROW` and `gtid_mode = OFF` (the defaults of 8.4), and `mysqlbinlog` must be in `PATH`. The user needs `RELOAD` (or `FLUSH_TABLES`), `REPLICATION CLIENT` and `REPLICATION SLAVE` on `*.*`, besides the privileges listed under Permissions. `test-connection` checks all of this.
+
+A full backup is made instead, with a warning in the log and in Slack, when:
+
+- there is no earlier full backup, or part of the chain is missing;
+- the server no longer has the binary log the changes start in (`binlog_expire_logs_seconds` is 30 days by default, and `PURGE BINARY LOGS` removes logs sooner), or its logs were reset;
+- the server is another one than that of the parent backup (its `server_uuid` differs);
+- a statement names the database but would be left out. `mysqlbinlog --database` drops a statement such as `CREATE TABLE shop.t (...)` run from a session that has no default database, and keeps it after `USE shop`. After each copy of the changes, the same range is read once more without the filter and compared, and nothing from that second read is stored. The check looks for the database name in statements, so it can also trigger on a statement that does not matter, which costs one extra full backup. Row changes (`INSERT`, `UPDATE`, `DELETE`) are always kept. The second read passes the whole server's log through `dbbackup`, which takes time on a busy server.
+
+### Restoring
+
+    dbbackup restore --config dbbackup.yaml --file <last backup wanted>
+
+`--file` is any backup in a chain; the ones before it are found beside it, on disk or in S3, and all checksums are checked first. The dump is loaded and the changes are replayed in order into the running server. The target database must be empty, or `--force` replaces the objects that are in the full backup.
+
+- The changes carry the name of their database, so a chain can only be restored into the database it came from. `--target` with another name is refused, except for a full backup alone. `--table` does not work with chains.
+- The user needs `SUPER` or `REPLICATION_APPLIER`, or `BINLOG_ADMIN` with `SESSION_VARIABLES_ADMIN`, because row changes are replayed with `BINLOG` statements. Procedures, functions and triggers defined by another user need `SET_ANY_DEFINER`, and `SYSTEM_USER` as well when that user has it. These are checked before anything is changed.
+- MySQL cannot roll back, so an error part way leaves the database half restored. Restore again into an emptied database.
+- The uncompressed dump is unpacked into the temporary directory (`TMPDIR`), and a backup needs the same space in `storage.path`.
+
+`verify` checks the checksums of the whole chain and reads every archive. It does not replay them.
 
 ## Scheduling
 
@@ -229,6 +258,10 @@ MySQL:
     GRANT SHOW_ROUTINE ON *.* TO backup_user;
     -- restore
     GRANT ALL ON shop.* TO backup_user;
+    -- incremental backups: also, for backup
+    GRANT RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO backup_user;
+    -- and for restoring them
+    GRANT BINLOG_ADMIN, SESSION_VARIABLES_ADMIN ON *.* TO backup_user;
 
 `mysqldump` exits successfully but leaves out triggers without `TRIGGER`, and procedures and functions without `SHOW_ROUTINE`, so `backup` refuses to run without them.
 
@@ -361,8 +394,9 @@ A backup whose upload failed is only on disk: `list` does not show it and no com
 ## Limitations
 
 - Checksums are not signatures; deliberate changes to a backup are not detected.
-- Incremental backups are for PostgreSQL only. A restored data directory has been started on a test server, not put in place of an installed one, and backups from a standby or across a timeline change have not been tried.
+- Incremental backups are for PostgreSQL and MySQL only. A restored PostgreSQL data directory has been started on a test server, not put in place of an installed one, and backups from a standby or across a timeline change have not been tried.
 - Users, roles and server-wide settings are not part of a backup.
+- MySQL incremental backups: only MySQL 8.4 was tried, and only a single server. Replicas, GTID mode, encrypted binary logs and MySQL 8.0 are untested or unsupported.
 - MySQL backups are only consistent for InnoDB tables, and schema changes during a backup can make it fail or be inconsistent.
 - MongoDB: single servers only (no sharded clusters), no connection strings such as `mongodb+srv://`, and no TLS settings.
 - S3 storage has not been tested against AWS. Google Cloud Storage and Azure are not supported.
